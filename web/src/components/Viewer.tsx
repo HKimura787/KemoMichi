@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, forwardRef } from "react";
+import { editGuide, guideCenter, guidePixels, type GuideMode, type Point } from "../guideGeometry";
 import { mediaUrl } from "../api";
 import { useI18n } from "../i18n";
 import type { ColorAdjust, Detection, FileDetail, Guide, ShapeKind, VideoInfo } from "../types";
@@ -33,6 +34,8 @@ interface Props {
   compare: boolean;
   guides: Guide[];
   showGuides: boolean;
+  guideEdit: { id: string; mode: GuideMode } | null;
+  onGuideEdited: (guide: Guide) => void;
   detections: Detection[];
   showBoxes: boolean;
   boxThreshold: number;
@@ -56,6 +59,15 @@ export const Viewer = forwardRef<ViewerHandle, Props>(function Viewer(props, ref
   const [hover, setHover] = useState<[number, number] | null>(null);
   const [frame, setFrame] = useState(0);
   const drag = useRef<{ x: number; y: number; vx: number; vy: number } | null>(null);
+  const [preview, setPreview] = useState<Guide | null>(null);
+  const gesture = useRef<{ id: number; guide: Guide; mode: GuideMode; from: Point; vertex: number; last: Guide } | null>(null);
+  const cancelEdit = useCallback(() => {
+    const id = gesture.current?.id;
+    gesture.current = null;
+    if (id !== undefined && stageRef.current?.hasPointerCapture(id)) stageRef.current.releasePointerCapture(id);
+    setPreview(null);
+  }, []);
+  useLayoutEffect(cancelEdit, [detail?.id, props.mediaSession, props.guideEdit?.id, props.guideEdit?.mode, props.showGuides, cancelEdit]);
   const isVideo = detail?.kind === "video";
   const onFrameRef = useRef(props.onFrame);
   onFrameRef.current = props.onFrame;
@@ -213,11 +225,42 @@ export const Viewer = forwardRef<ViewerHandle, Props>(function Viewer(props, ref
     return [Math.min(1, Math.max(0, x)), Math.min(1, Math.max(0, y))];
   };
 
+  const selected = props.showGuides ? props.guides.find(g => g.id === props.guideEdit?.id) : undefined;
+  const pointerPixel = (e: React.PointerEvent): Point => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return [(e.clientX - rect.left - view.x) / view.scale, (e.clientY - rect.top - view.y) / view.scale];
+  };
+  const beginEdit = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!selected || !natural || !props.guideEdit || props.drawing || e.button !== 0 || gesture.current) return;
+    const mode = props.guideEdit.mode;
+    const from = pointerPixel(e);
+    let vertex = -1;
+    if (mode === "vertex") {
+      const handle = (e.target as Element).closest("[data-guide-vertex]");
+      if (!handle) return;
+      vertex = Number(handle.getAttribute("data-guide-vertex"));
+    }
+    drag.current = null;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    gesture.current = { id: e.pointerId, guide: selected, mode, from, vertex, last: selected };
+  };
+  const updateEdit = (e: React.PointerEvent<HTMLDivElement>, finish = false) => {
+    const g = gesture.current;
+    if (!g || e.pointerId !== g.id || !natural) return;
+    const result = editGuide(g.guide, natural, g.mode, g.from, pointerPixel(e), g.vertex);
+    if (result) g.last = result;
+    if (finish) {
+      cancelEdit();
+      if (g.last !== g.guide && JSON.stringify(g.last.points) !== JSON.stringify(g.guide.points)) props.onGuideEdited(g.last);
+    } else setPreview(g.last);
+  };
+
   const needed: Record<ShapeKind, number> = { line: 2, triangle: 3, rect: 2, circle: 2, polygon: Infinity };
 
   const onWheel = (e: React.WheelEvent) => {
     const stage = stageRef.current;
-    if (!stage) return;
+    if (!stage || gesture.current) return;
     const rect = stage.getBoundingClientRect();
     const px = e.clientX - rect.left, py = e.clientY - rect.top;
     const factor = Math.exp(-e.deltaY * 0.0015);
@@ -229,7 +272,7 @@ export const Viewer = forwardRef<ViewerHandle, Props>(function Viewer(props, ref
   };
 
   const onMouseDown = (e: React.MouseEvent) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || selected) return;
     if (props.drawing) {
       const p = toImage(e);
       if (!p) return;
@@ -258,6 +301,7 @@ export const Viewer = forwardRef<ViewerHandle, Props>(function Viewer(props, ref
   };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") cancelEdit();
       if (e.key === "Enter" && props.drawing === "polygon") finishPolygon();
     };
     window.addEventListener("keydown", onKey);
@@ -281,6 +325,10 @@ export const Viewer = forwardRef<ViewerHandle, Props>(function Viewer(props, ref
 
   return (
     <div ref={stageRef} className={`stage${props.drawing ? " drawing" : ""}`}
+         style={selected ? { touchAction: "none", cursor: props.guideEdit?.mode === "move" ? "move" : "crosshair" } : undefined}
+         onPointerDown={beginEdit} onPointerMove={e => updateEdit(e)} onPointerUp={e => updateEdit(e, true)}
+         onPointerCancel={e => { if (gesture.current?.id === e.pointerId) cancelEdit(); }}
+         onLostPointerCapture={e => { if (gesture.current?.id === e.pointerId) cancelEdit(); }}
          onWheel={onWheel} onMouseDown={onMouseDown} onMouseMove={onMouseMove}
          onMouseUp={() => (drag.current = null)} onMouseLeave={() => (drag.current = null)}
          onDoubleClick={finishPolygon}>
@@ -323,9 +371,9 @@ export const Viewer = forwardRef<ViewerHandle, Props>(function Viewer(props, ref
         )}
         {natural && (
           <svg className="overlay" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
-            {props.showGuides && props.guides.map((g) => <GuideShape key={g.id} guide={g} w={w} h={h} lw={lineWidth} />)}
+            {props.showGuides && props.guides.map((g) => <GuideShape key={g.id} guide={preview?.id === g.id ? preview : g} w={w} h={h} lw={lineWidth} />)}
             {props.drawing && (draft.length > 0 || hover) && (
-              <GuideShape guide={{ id: "draft", shape: props.drawing, name: "", color: "#FFFFFF", width: 2,
+              <GuideShape guide={{ id: "draft", shape: props.drawing, name: "", color: "#FFFFFF", width: 1,
                                    points: hover ? [...draft, hover] : draft }} w={w} h={h} lw={lineWidth} dashed />
             )}
             {boxes.map((d, i) => {
@@ -342,6 +390,8 @@ export const Viewer = forwardRef<ViewerHandle, Props>(function Viewer(props, ref
                 </g>
               );
             })}
+            {selected && props.guideEdit && <GuideHandles guide={preview ?? selected} mode={props.guideEdit.mode}
+                                                            w={w} h={h} scale={view.scale} />}
           </svg>
         )}
       </div>
@@ -355,9 +405,32 @@ export const Viewer = forwardRef<ViewerHandle, Props>(function Viewer(props, ref
   );
 });
 
+function GuideHandles({ guide, mode, w, h, scale }: { guide: Guide; mode: GuideMode; w: number; h: number; scale: number }) {
+  const points = guidePixels(guide, { w, h });
+  if (!points.length) return null;
+  const center = guideCenter(guide, points);
+  const radius = 7 / scale;
+  if (mode === "vertex") {
+    return <g>{points.map(([x, y], index) => <g key={index}>
+      <circle cx={x} cy={y} r={radius} fill="#fff" stroke="#111" strokeWidth={2 / scale} />
+      <circle data-guide-vertex={index} cx={x} cy={y} r={12 / scale} fill="transparent" pointerEvents="all" />
+    </g>)}</g>;
+  }
+  // Keep the rotation grip away from the pivot even for tiny or degenerate shapes.
+  const far = points.reduce((a, b) => Math.hypot(b[0] - center[0], b[1] - center[1]) >
+    Math.hypot(a[0] - center[0], a[1] - center[1]) ? b : a);
+  const handle = mode === "move" ? center : Math.hypot(far[0] - center[0], far[1] - center[1]) >= 2 * radius ? far
+    : [center[0] + (center[0] < w / 2 ? 1 : -1) * 3 * radius, center[1]];
+  return <g data-guide-handle={mode} transform={`translate(${handle[0]} ${handle[1]}) scale(${1 / scale})`} pointerEvents="all">
+    <circle r="11" fill="#fff" stroke="#111" strokeWidth="2" />
+    <path d={mode === "move" ? "M-7 0H7 M0 -7V7 M-5 -2L-7 0L-5 2 M5 -2L7 0L5 2 M-2 -5L0 -7L2 -5 M-2 5L0 7L2 5"
+                           : "M5 -2A5.5 5.5 0 1 0 5 3 M5 -6V-1H0"} fill="none" stroke="#111" strokeWidth="1.6" strokeLinejoin="round" />
+  </g>;
+}
+
 export function GuideShape({ guide, w, h, lw, dashed }: { guide: Guide; w: number; h: number; lw: number; dashed?: boolean }) {
-  const pts = guide.points.map(([x, y]) => [x * w, y * h] as const);
-  const width = (guide.width || 2) * lw;
+  const pts = guidePixels(guide, { w, h });
+  const width = (guide.width || 1) * lw;
   const dash = dashed ? `${6 * lw} ${4 * lw}` : undefined;
   const common = { fill: "none", strokeLinejoin: "round" as const, strokeDasharray: dash };
   let shape: JSX.Element | null = null;
@@ -369,10 +442,6 @@ export function GuideShape({ guide, w, h, lw, dashed }: { guide: Guide; w: numbe
   );
   if (guide.shape === "line" && pts.length >= 2) {
     shape = draw((s, sw) => <line x1={pts[0][0]} y1={pts[0][1]} x2={pts[1][0]} y2={pts[1][1]} stroke={s} strokeWidth={sw} strokeDasharray={dash} />);
-  } else if (guide.shape === "rect" && pts.length >= 2) {
-    const x = Math.min(pts[0][0], pts[1][0]), y = Math.min(pts[0][1], pts[1][1]);
-    const rw = Math.abs(pts[1][0] - pts[0][0]), rh = Math.abs(pts[1][1] - pts[0][1]);
-    shape = draw((s, sw, fill) => <rect x={x} y={y} width={rw} height={rh} {...common} fill={fill ?? "none"} stroke={s} strokeWidth={sw} />);
   } else if (guide.shape === "circle" && pts.length >= 2) {
     const r = Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]);
     shape = draw((s, sw, fill) => <circle cx={pts[0][0]} cy={pts[0][1]} r={r} {...common} fill={fill ?? "none"} stroke={s} strokeWidth={sw} />);
@@ -414,7 +483,7 @@ const RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
  * while a video is being prepared or cannot be analysed.
  */
 export function Transport({
-  video, message, onPrevFile, onNextFile, canPrev, canNext, eventButtons,
+  video, message, fileNavigation, eventButtons,
 }: {
   video?: {
     frame: number; total: number; frameTimes: number[]; segments: Segment[]; exact: boolean;
@@ -423,7 +492,7 @@ export function Transport({
     isPlaying: boolean; onTogglePlay: () => void; onStep: (delta: number) => void; onStop: () => void;
   };
   message?: string;
-  onPrevFile: () => void; onNextFile: () => void; canPrev: boolean; canNext: boolean;
+  fileNavigation: React.ReactNode;
   eventButtons: React.ReactNode;
 }) {
   const { t } = useI18n();
@@ -476,8 +545,7 @@ export function Transport({
       {message && <div className="msg" role="status">{message}</div>}
       <div className="ctl">
         <div className="g">
-          <button type="button" className="pb2" onClick={onPrevFile} disabled={!canPrev}
-                  aria-label={t("video.prevFile")} title={`${t("video.prevFile")} (←)`}><Icon d={ICONS.prevFile} /></button>
+          {fileNavigation}
           {v && <>
             <button type="button" className="pb2" onClick={() => v.onStep(-1)}
                     aria-label={t("video.back1")} title={`${t("video.back1")} (,)`}><Icon d={ICONS.back} /></button>
@@ -490,8 +558,6 @@ export function Transport({
             <button type="button" className="pb2" onClick={() => v.onStep(1)}
                     aria-label={t("video.fwd1")} title={`${t("video.fwd1")} (.)`}><Icon d={ICONS.forward} /></button>
           </>}
-          <button type="button" className="pb2" onClick={onNextFile} disabled={!canNext}
-                  aria-label={t("video.nextFile")} title={`${t("video.nextFile")} (→)`}><Icon d={ICONS.nextFile} /></button>
         </div>
         {v && (
           <>

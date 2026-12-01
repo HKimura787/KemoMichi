@@ -31,6 +31,22 @@ def client(demo):
         yield c
 
 
+def test_guarded_undo_uses_one_history_for_entries_and_bulk_input(client):
+    edited = client.patch("/api/files", json={"ids": [1, 2], "values": {"Note": "bulk"}}).json()
+    action = edited["undoAction"]
+    assert action["count"] == 2 and action["fields"] == ["Note"]
+    started = client.post("/api/events", json={"fileId": 1, "species": "SpeciesA"}).json()
+    assert client.post("/api/undo", json={"expectedId": action["id"]}).status_code == 409
+    undone = client.post("/api/undo", json={"expectedId": started["undoAction"]["id"]}).json()
+    assert undone["open"] == [] and undone["duplicates"] == {}
+    assert undone["action"] == started["undoAction"] == undone["redoAction"]
+    assert undone["undoAction"] == action
+    assert client.get("/api/files/2").json()["values"]["Note"] == "bulk"
+    restored = client.post("/api/redo").json()
+    assert restored["open"][0]["id"] == started["event"]["id"]
+    assert restored["canRedo"] is False
+
+
 def test_project_and_files(client):
     project = client.get("/api/project").json()
     on_disk = len(scan_media(Path(project["root"])))  # 25 images, plus 2 videos when ffmpeg made them
@@ -284,6 +300,21 @@ def test_file_tree_state_bits_follow_species_and_delete_flag(client):
     assert client.patch("/api/files", json={"ids": [ids[2]], "values": {flag: "true", "DeleteFlag": "true"}}).status_code == 200
     state = {f[0]: f[3] for f in _tree(client)["files"]}
     assert [state[i] for i in ids[:4]] == [1, 2, 3, 0]
+
+
+def test_file_tree_counts_only_editable_palette_flags(client):
+    ws = client.app.state.workspace
+    p = ws.project
+    ids = client.get("/api/files/ids").json()
+    fields = ["SpeciesA", "SpeciesB", "SpeciesC", "SpeciesName"]
+    with p.conn:
+        p.conn.execute("UPDATE TemplateTable SET Visible='false' WHERE DataLabel='SpeciesB'")
+        for field, file_id in zip(fields, ids):
+            p.conn.execute(f'UPDATE DataTable SET "{field}"=? WHERE Id=?', ("true", file_id))
+    p.reload_template()
+    ws.sidecar.set("eventColumns", {"startInside": "SpeciesC"})
+    ws.sidecar.set("palette", {"items": [{"flag": field} for field in fields]})
+    assert [f[0] for f in _tree(client)["files"] if f[3] & 1] == [ids[0]]
 
 
 def test_file_tree_follows_the_filter_and_skips_duplicated_rows(client):
@@ -648,3 +679,202 @@ def test_request_arriving_after_the_project_was_closed_is_not_a_crash(client):
     late = client.get(f"/api/files/{first}")
     assert late.status_code == 409 and late.json()["error"] == "error.noProject"
 
+
+
+@pytest.mark.parametrize(("kind", "filename"), [("events", "KemoMichiEvents.csv"), ("csv", "TimelapseTemplate.csv")])
+def test_csv_download_preserves_existing_export(client, demo, kind, filename):
+    saved = demo.parent / filename
+    saved.write_bytes(b"previous export")
+    response = client.get(f"/api/export/{kind}/download", params={"projectPath": str(demo)})
+    assert response.status_code == 200
+    assert response.content.startswith(b"\xef\xbb\xbf")
+    assert filename in response.headers["content-disposition"]
+    assert saved.read_bytes() == b"previous export"
+
+
+def test_export_folder_only_opens_current_local_project(client, demo, monkeypatch):
+    opened = []
+    monkeypatch.setattr("kemoserver.desktop.open_folder", opened.append)
+    assert client.post("/api/export/open-folder", json={"projectPath": str(demo)}).status_code == 200
+    assert opened == [demo.parent]
+    assert client.post("/api/export/open-folder", json={"projectPath": "other.ddb"}).status_code == 409
+    client.app.state.config.host = "0.0.0.0"
+    assert client.post("/api/export/open-folder", json={"projectPath": str(demo)}).status_code == 403
+    assert opened == [demo.parent]
+
+
+@pytest.mark.parametrize(("method", "route", "payload"), [
+    ("PUT", "/api/settings/bboxThreshold", {"value": 0.7}),
+    ("POST", "/api/template/species", {"name": "Other"}),
+    ("POST", "/api/template/species-counters", {"flags": ["SpeciesA"]}),
+    ("POST", "/api/template/event-columns", {"keys": ["entry"]}),
+])
+def test_settings_refuse_another_project(client, method, route, payload):
+    before = client.get("/api/project").json()
+    response = client.request(method, route, json={**payload, "expectedPath": "/other/field.ddb"})
+    assert response.status_code == 409
+    after = client.get("/api/project").json()
+    assert after["controls"] == before["controls"]
+    assert after["settings"] == before["settings"]
+
+
+def test_settings_and_event_rows_survive_failed_remapping(client, monkeypatch):
+    assert client.post("/api/events", json={"fileId": 1, "frame": None, "species": "SpeciesA"}).is_success
+    before = client.get("/api/project").json()
+    values = client.get("/api/files/1").json()["values"]
+
+    def reject_sync(*args):
+        raise ProjectError("error.badSetting")
+
+    monkeypatch.setattr(app_module.events, "sync_file", reject_sync)
+    response = client.put("/api/settings/eventColumns", json={
+        "value": {**before["eventColumns"], "entry": None}, "expectedPath": before["path"]})
+    assert response.status_code == 400
+    assert client.get("/api/project").json()["settings"] == before["settings"]
+    assert client.get("/api/files/1").json()["values"] == values
+
+
+@pytest.mark.parametrize(("kind", "choices", "default", "sample"), [
+    ("Note", [], "", "夜間の記録"),
+    ("Flag", [], "false", "true"),
+    ("Counter", [], "0", "2"),
+    ("DecimalAny", [], "0", "-3.75"),
+    ("FixedChoice", ["昼", "夜"], "", "夜"),
+])
+def test_add_record_field_preserves_rows_and_template(bare, kind, choices, default, sample):
+    client, root = bare
+    path = root / "Template.ddb"
+    before = client.get("/api/files").json()["rows"]
+    response = client.post("/api/template/record-field", json={
+        "expectedPath": str(path), "name": "識別結果", "kind": kind, "choices": choices,
+    })
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    added = next(c for c in payload["controls"] if c["label"] == "識別結果")
+    field = added["dataLabel"]
+    assert payload["settings"]["pinnedFields"] == [field]
+    assert added["type"] == kind and added["choices"] == choices and payload["templateUpdated"]
+    for file in (path, path.with_suffix(".tdb")):
+        assert _template_labels(file)[field] == (kind, "識別結果", default)
+        if choices:
+            with sqlite3.connect(file) as db:
+                saved, = db.execute("SELECT List FROM TemplateTable WHERE DataLabel=?", (field,)).fetchone()
+                assert json.loads(saved)["ChoiceListNonEmpty"] == choices
+    after = client.get("/api/files").json()["rows"]
+    assert [r["id"] for r in before] == [r["id"] for r in after]
+    for old, new in zip(before, after):
+        assert new["values"] == {**old["values"], field: default}
+    assert client.patch("/api/files", json={"ids": [after[0]["id"]], "values": {field: sample}}).status_code == 200
+    if kind == "Flag":
+        assert payload["settings"]["palette"]["items"] == []
+
+
+def test_invalid_record_field_or_target_never_changes_schema(bare):
+    client, root = bare
+    path = str(root / "Template.ddb")
+    original = client.get("/api/project").json()["controls"]
+    def add(**overrides):
+        data = {"expectedPath": path, "name": "個体の特徴", "kind": "Note", "choices": []}
+        return client.post("/api/template/record-field", json={**data, **overrides})
+    for invalid in ({"name": " "}, {"name": "file"}, {"kind": "File"}, {"choices": ["x"]},
+                    {"kind": "FixedChoice", "choices": []}, {"kind": "FixedChoice", "choices": ["x", " x "]},
+                    {"kind": "FixedChoice", "choices": [""]}):
+        assert add(**invalid).status_code in (400, 422)
+    assert add(expectedPath="different.ddb").status_code == 409
+    assert client.post("/api/project/open", json={"path": path, "readOnly": True}).status_code == 200
+    assert add().status_code == 400
+    assert client.get("/api/project").json()["controls"] == original
+
+def test_record_field_pins_in_order_and_rolls_back_on_sidecar_failure(bare):
+    client, root = bare
+    path = root / "Template.ddb"
+    def add(name):
+        return client.post("/api/template/record-field", json={
+            "expectedPath": str(path), "name": name, "kind": "Note", "choices": [],
+        })
+    assert add("観察").json()["settings"]["pinnedFields"] == ["Field"]
+    assert add("メモ").json()["settings"]["pinnedFields"] == ["Field", "Field2"]
+    with sqlite3.connect(str(path) + ".kemomichi") as db:
+        db.execute("""CREATE TRIGGER fail_pin BEFORE INSERT ON settings WHEN new.key = 'pinnedFields'
+                      BEGIN SELECT RAISE(ABORT, 'simulated failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="simulated failure"):
+        add("備考")
+    assert "Field3" not in _columns(path)
+    assert "Field3" not in _template_labels(path.with_suffix(".tdb"))
+    assert "Field3" not in _template_labels(path)
+    assert client.get("/api/project").json()["settings"]["pinnedFields"] == ["Field", "Field2"]
+
+
+@pytest.mark.parametrize(("stored", "valid"), [
+    ("Note", []), (3, []), ({"Note": True}, []), (["Note", None, 2, "", "Note"], ["Note"]),
+])
+def test_malformed_pinned_fields_can_be_opened_and_extended(bare, stored, valid):
+    client, root = bare
+    client.app.state.workspace.sidecar.set("pinnedFields", stored)
+    assert client.get("/api/project").json()["settings"]["pinnedFields"] == valid
+    added = client.post("/api/template/record-field", json={
+        "expectedPath": str(root / "Template.ddb"), "name": "観察", "kind": "Note",
+    })
+    assert added.status_code == 200
+    assert added.json()["settings"]["pinnedFields"] == [*valid, "Field"]
+    assert client.put("/api/settings/pinnedFields", json={"value": stored}).status_code == 422
+
+
+def test_button_names_preserve_inferred_palette_events_and_history(client, monkeypatch):
+    ws = client.app.state.workspace
+    with ws.sidecar.conn:
+        ws.sidecar.conn.execute("DELETE FROM settings WHERE key='palette'")
+    path = client.get("/api/project").json()["path"]
+    assert any(item["flag"] == "SpeciesA" for item in client.get("/api/palette/suggest").json()["items"])
+    assert client.post("/api/events", json={"fileId": 1, "species": "SpeciesA"}).status_code == 200
+    before = client.get("/api/events").json(), client.get("/api/files").json(), ws.project.history_state()
+    monkeypatch.setattr(app_module.events, "resync_all", lambda *a, **kw: pytest.fail("unexpected resync"))
+    names = {"SpeciesA": "シカ"}
+    saved = client.put("/api/settings/buttonNames", json={"expectedPath": path, "value": names})
+    assert saved.status_code == 200 and saved.json()["settings"]["buttonNames"] == names
+    assert "palette" not in client.get("/api/project").json()["settings"]
+    assert before == (client.get("/api/events").json(), client.get("/api/files").json(), ws.project.history_state())
+    for value in (["SpeciesA"], {"SpeciesA": True}, {"Note": "x"}, {"Missing": "x"}):
+        assert client.put("/api/settings/buttonNames", json={"expectedPath": path, "value": value}).status_code == 422
+    assert client.put("/api/settings/buttonNames", json={"value": {}}).status_code == 422
+    assert client.put("/api/settings/buttonNames", json={"value": {}, "expectedPath": "other"}).status_code == 409
+    assert client.post("/api/project/open", json={"path": path, "readOnly": True}).status_code == 200
+    assert client.put("/api/settings/buttonNames", json={"value": {}, "expectedPath": path}).status_code == 400
+    assert client.get("/api/project").json()["settings"]["buttonNames"] == names
+
+
+def test_folder_guides_reopen_with_source_and_edited_vertices(client):
+    path = client.get("/api/project").json()["path"]
+    child = "CamA\\2026-04"
+    def save(folder, value):
+        response = client.put("/api/folder-settings", json={
+            "folder": folder, "key": "guides", "value": value, "expectedPath": path})
+        assert response.status_code == 200
+        return response.json()
+    def load(folder):
+        return client.get("/api/folder-settings", params={"folder": folder}).json()
+
+    rect = {"id": "perimeter", "name": "範囲", "shape": "rect", "color": "#FFFFFF", "width": 2,
+            "points": [[0.1, 0.2], [0.7, 0.1], [0.9, 0.8], [0.3, 0.9]]}
+    edited = {**rect, "points": [[0.2, 0.2], *rect["points"][1:]]}
+    assert load(child)["guidesSource"] is None
+    save("", [rect])
+    assert load(child)["guidesSource"] == ""
+    save("CamA", [rect])
+    assert load(child)["guidesSource"] == "CamA"
+    assert save(child, [edited])["guidesSource"] == child
+    assert client.post("/api/project/open", json={"path": path}).status_code == 200
+    assert load(child)["guides"] == [edited] and load("CamA")["guides"] == [rect]
+    assert save(child, [])["guides"] == [] and load(child)["guidesSource"] == child
+    restored = save(child, None)
+    assert restored["guidesSource"] == "CamA" and restored["guides"] == [rect]
+
+
+@pytest.mark.parametrize("key", ["guides", "color"])
+def test_folder_settings_guard_project_and_readonly(client, key):
+    path = client.get("/api/project").json()["path"]
+    data = {"folder": "CamA", "key": key, "value": []}
+    assert client.put("/api/folder-settings", json={**data, "expectedPath": "another.ddb"}).status_code == 409
+    assert client.post("/api/project/open", json={"path": path, "readOnly": True}).status_code == 200
+    assert client.put("/api/folder-settings", json={**data, "expectedPath": path}).status_code == 400
+    assert client.get("/api/folder-settings", params={"folder": "CamA"}).json()[key] is None

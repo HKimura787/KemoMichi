@@ -1,11 +1,14 @@
 import csv
 import sqlite3
 
+import pytest
+
 from conftest import needs_ffmpeg
 
 from kemocore import events
 from kemocore.sidecar import Sidecar
-from kemocore.timelapse.project import TimelapseProject
+from kemocore.timelapse.project import ProjectError, TimelapseProject
+from kemocore.timelapse.recognitions import DETECTIONS_SQL, DETECTIONS_VIDEO_SQL
 
 COLUMNS = {"speciesName": "SpeciesName", "individual": "Individual", "entry": "EntrySec", "exit": "ExitSec", "exitFile": "ExitFile", "startInside": "InsideAtStart",
            "endInside": "InsideAtEnd", "duration": "StayDuration"}
@@ -80,13 +83,107 @@ def test_several_events_in_one_file_get_one_row_each(demo):
     assert project.file(1)["values"]["ExitFile"] == ""
 
 
-def test_event_writes_are_not_in_the_undo_history(demo):
+def test_record_and_event_history_in_order(demo):
     project, sidecar = setup(demo)
-    project.update([2], {"Note": "mine"})
-    events.start_event(project, sidecar, 1, None, False, "SpeciesA")
+    project.update([1, 2], {"SpeciesB": "true", "SpeciesBCount": 4})
+    before = project.file(1)
+    event = events.start_event(project, sidecar, 1, None, False, "SpeciesA")
+    events.end_event(project, sidecar, event["id"], 2, None, False)
+    events.update_event(project, sidecar, event["id"], {"individual": "A"})
+    events.update_event(project, sidecar, event["id"], {"reopen": True})
+    events.delete_event(project, sidecar, event["id"])
+    assert project.undo().action()["kind"] == "delete"
+    assert sidecar.event(event["id"])["open"]
+    assert project.undo().action()["kind"] == "reopen"
+    assert project.file(1)["values"]["ExitFile"] == "IMG_0002.JPG"
+    assert project.undo().action()["kind"] == "update"
+    assert sidecar.event(event["id"])["individual"] == event["individual"]
+    assert project.undo().action()["kind"] == "end"
+    assert sidecar.event(event["id"])["open"]
+    assert project.undo().action()["kind"] == "start"
+    assert sidecar.events() == []
+    assert project.file(1) == before
+    edit = project.undo().action()
+    assert (edit["kind"], edit["count"], edit["fileIds"]) == ("edit", 2, [1, 2])
+    assert project.file(2)["values"]["SpeciesBCount"] == "0"
+    for kind in ("edit", "start", "end", "update", "reopen", "delete"):
+        assert project.redo().action()["kind"] == kind
+    assert sidecar.events() == []
     project.undo()
-    assert project.file(2)["values"]["Note"] == ""
-    assert project.file(1)["values"]["SpeciesA"] == "true"
+    project.update([1], {"Note": "another edit"})
+    assert project.redo() is None
+
+
+def test_undo_duplicate_preserves_id_user_fields_and_markers(demo):
+    project, sidecar = setup(demo)
+    events.start_event(project, sidecar, 1, None, False, "SpeciesA")
+    second = events.start_event(project, sidecar, 1, None, False, "SpeciesC")
+    duplicate, = sidecar.duplicates_of(1)
+    project.update([duplicate], {"Note": "observed"})
+    project.set_markers(duplicate, "SpeciesCCount", [[0.25, 0.5]])
+    events.delete_event(project, sidecar, second["id"])
+    assert project.file(duplicate) is None
+    project.undo()
+    assert sidecar.duplicates_of(1) == [duplicate]
+    assert project.file(duplicate)["values"]["Note"] == "observed"
+    assert project.markers(duplicate)["SpeciesCCount"] == [[0.25, 0.5]]
+    project.undo()
+    assert project.file(duplicate)["values"]["Note"] == ""
+    project.redo()
+    project.redo()
+    assert project.file(duplicate) is None
+
+
+def test_replaying_creation_preserves_later_detections_and_markers(demo):
+    project, sidecar = setup(demo)
+    events.start_event(project, sidecar, 1, None, False, "SpeciesA")
+    events.start_event(project, sidecar, 1, None, False, "SpeciesC")
+    duplicate, = sidecar.duplicates_of(1)
+    project.set_markers(duplicate, "SpeciesCCount", [[0.25, 0.5]])
+    with project.conn:
+        project.conn.execute(DETECTIONS_SQL.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "))
+        project.conn.execute(DETECTIONS_VIDEO_SQL.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS "))
+        detection = project.conn.execute(
+            "INSERT INTO Detections (category, conf, bbox, Id) VALUES ('3', 0.8, '0.1,0.2,0.3,0.4', ?)",
+            (duplicate,)).lastrowid
+        project.conn.execute("INSERT INTO DetectionsVideo VALUES (3, 25, ?)", (detection,))
+    project.undo()
+    assert project.file(duplicate) is None
+    assert project.conn.execute("SELECT COUNT(*) FROM Detections WHERE Id=?", (duplicate,)).fetchone()[0] == 0
+    project.redo()
+    assert project.markers(duplicate)["SpeciesCCount"] == [[0.25, 0.5]]
+    assert project.conn.execute("SELECT Id FROM Detections WHERE detectionID=?", (detection,)).fetchone()[0] == duplicate
+    assert project.conn.execute("SELECT frame_number FROM DetectionsVideo WHERE detectionID=?", (detection,)).fetchone()[0] == 3
+
+
+def test_failed_event_leaves_both_databases_and_history_unchanged(demo, monkeypatch):
+    project, sidecar = setup(demo)
+    original = project.file(1)
+    undo = project.history_state()
+    sync = events.sync_file
+    def fail_after_sync(data, rest, source):
+        sync(data, rest, source)
+        raise RuntimeError("write failed")
+    monkeypatch.setattr(events, "sync_file", fail_after_sync)
+    with pytest.raises(RuntimeError, match="write failed"):
+        events.start_event(project, sidecar, 1, None, False, "SpeciesA")
+    assert project.file(1) == original
+    assert sidecar.events() == []
+    assert project.history_state() == undo
+
+
+def test_invalid_frame_edit_preserves_saved_event_and_history(demo):
+    project, sidecar = setup(demo)
+    video = project.ids({"text": "VID_0001"})
+    if not video:
+        pytest.skip("demo has no video")
+    event = events.start_event(project, sidecar, video[0], 3, False)
+    saved = events.end_event(project, sidecar, event["id"], video[0], 6, False)
+    undo = project.history_state()
+    with pytest.raises(ProjectError, match="event.endBeforeStart"):
+        events.update_event(project, sidecar, event["id"], {"end_frame": 1})
+    assert sidecar.event(event["id"]) == saved
+    assert project.history_state() == undo
 
 
 def test_continuity_warnings(demo):
@@ -166,3 +263,17 @@ def test_individual_numbers_are_never_reused(demo):
     named = events.start_event(project, sidecar, 4, None, False, "SpeciesB", "male A")
     assert (first["individual"], third["individual"], named["individual"]) == ("1", "3", "male A")
     assert project.file(3)["values"]["SpeciesName"] == "SpeciesB"
+
+
+def test_redo_after_mapping_change_writes_current_output_columns(demo):
+    project, sidecar = setup(demo)
+    event = events.start_event(project, sidecar, 1, None, False, "SpeciesA")
+    project.undo()
+    sidecar.set(events.SETTINGS_KEY, {**COLUMNS, "individual": "Note"})
+    events.resync_all(project, sidecar)
+    project.redo()
+    assert sidecar.event(event["id"])["individual"] == "1"
+    assert project.file(1)["values"]["Note"] == "1"
+    project.undo()
+    assert sidecar.events() == []
+    assert project.file(1)["values"]["Note"] == ""

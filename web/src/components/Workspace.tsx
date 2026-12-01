@@ -1,10 +1,11 @@
+import { ActionIcon } from "./ActionIcon";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, type EventResult } from "../api";
 import { useI18n } from "../i18n";
-import type { ColorAdjust, Detection, FileDetail, Filter, Guide, Info, Palette, Project, ReviewPosition, RestEvent, Row, ShapeKind, VideoInfo } from "../types";
+import type { HistoryAction, HistoryState, ColorAdjust, Detection, FileDetail, Filter, Guide, Info, Palette, Project, ReviewPosition, RestEvent, Row, ShapeKind, VideoInfo } from "../types";
 import { useToast } from "../ui";
 import { DELETED, ENTERED, type TreeData } from "../tree";
-import { DataPanel, isTrue, speciesChange } from "./DataPanel";
+import { DataPanel, editablePalette, isTrue, speciesChange } from "./DataPanel";
 import { FileTree } from "./FileTree";
 import { RecognitionDialog, SettingsDialog, ShortcutsDialog } from "./Dialogs";
 import { Grid } from "./Grid";
@@ -67,18 +68,33 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
   const [showBoxes, setShowBoxes] = useState(true);
   const [compare, setCompare] = useState(false);
   const [drawing, setDrawing] = useState<ShapeKind | null>(null);
-  const [folderGuides, setFolderGuides] = useState<{ guides: Guide[]; source: string | null }>({ guides: [], source: null });
+  const [guideEdit, setGuideEdit] = useState<{ id: string; mode: "vertex" | "move" | "rotate" } | null>(null);
+  const [guideState, setGuideState] = useState<{ folder: string; guides: Guide[]; source: string | null } | null>(null);
+  const guideQueue = useRef(Promise.resolve());
+  const guideRevision = useRef(0);
   const [folderColor, setFolderColor] = useState<ColorAdjust | null>(null);
   const [color, setColor] = useState<ColorAdjust>(NEUTRAL_COLOR);
-  const [dialog, setDialog] = useState<null | "settings" | "shortcuts" | "recognitions">(null);
+  const [dialog, setDialog] = useState<null | "fields" | "species" | "events" | "shortcuts" | "recognitions">(null);
+  const addedField = useRef<string | null>(null);
+  useEffect(() => {
+    if (dialog !== null || !addedField.current) return;
+    const label = addedField.current;
+    addedField.current = null;
+    const field = document.getElementById(`f-${label}`) ?? document.getElementById(`palette-${label}`);
+    if (!field) return;
+    field.scrollIntoView({ block: "nearest" });
+    const target = field.matches("input,select,textarea,button") ? field : field.querySelector<HTMLElement>("button");
+    target?.focus({ preventScroll: true });
+  }, [dialog]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const closeMenus = () => { setMenuOpen(false); setExportOpen(false); };
   const [pop, setPop] = useState<null | "color" | "guide">(null);
   const [selectedEvent, setSelectedEvent] = useState<number | null>(null);
   const [palette, setPalette] = useState<Palette>(project.settings.palette ?? { items: [], single: false });
-  const [canUndo, setCanUndo] = useState(project.canUndo);
-  const [canRedo, setCanRedo] = useState(project.canRedo);
+  const [historyState, setHistoryState] = useState<HistoryState>(project);
+  const historyHandler = useRef<(redo: boolean, expectedId?: string) => Promise<void>>(async () => {});
+  const [measuring, setMeasuring] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [tree, setTree] = useState<TreeData | null>(null);
   const [leftWidth, setLeftWidth] = useState(() => clampLeft(Number(stored("kemomichi.left.width")) || LEFT_DEFAULT));
@@ -131,8 +147,27 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
   }, [active]);
 
   const controls = project.controls;
-  const flagLabel = (label: string) => controls.find((c) => c.dataLabel === label)?.label ?? label;
+  const buttonNames = project.settings.buttonNames;
+  const aliases = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const item of [...(palette.inactiveItems ?? []), ...palette.items]) {
+      if (item.displayName?.trim()) names.set(item.flag, item.displayName.trim());
+    }
+    if (buttonNames && typeof buttonNames === "object") {
+      for (const [flag, name] of Object.entries(buttonNames)) {
+        if (typeof name === "string" && name.trim()) names.set(flag, name.trim());
+      }
+    }
+    return names;
+  }, [palette, buttonNames]);
+  const flagLabel = useCallback((flag: string) =>
+    aliases.get(flag) ?? controls.find(c => c.dataLabel === flag)?.label ?? flag, [controls, aliases]);
   const locked = useMemo(() => new Set(project.lockedColumns), [project.lockedColumns]);
+  const namedPalette = useMemo(() => ({
+    ...palette,
+    items: palette.items.map(item => ({ ...item, displayName: aliases.get(item.flag) })),
+  }), [aliases, palette]);
+  const inputPalette = useMemo(() => editablePalette(controls, namedPalette, locked), [controls, namedPalette, locked]);
   const currentId = ids[index] ?? null;
   const currentRow = currentId !== null ? rowsRef.current.get(currentId) ?? null : null;
   const folder = currentRow?.values.RelativePath ?? "";
@@ -160,9 +195,9 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
     const frame = positionRef.current?.fileId === currentId ? frameRef.current
       : resume.current?.fileId === currentId ? resume.current.frame : 0;
     frameRef.current = frame;
-    positionRef.current = { fileId: currentId, frame, filter, view };
+    positionRef.current = { fileId: currentId, frame, filter, view, ordinal: index + 1, visible: ids.length };
     savePosition();
-  }, [currentId, filter, view, savePosition]);
+  }, [currentId, filter, view, index, ids.length, savePosition]);
 
   useEffect(() => {
     const timer = window.setInterval(() => savePosition(), 1000);
@@ -193,6 +228,20 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
     setRowsVersion((v) => v + 1);
   }, []);
 
+  // The server caps returned rows at 500. Refresh any additional affected rows
+  // already in the client cache, so a large selection never shows old values.
+  const refreshChanges = useCallback(async (rows: Row[], changedIds: number[]) => {
+    storeRows(rows);
+    const returned = new Set(rows.map((row) => row.id));
+    const missing = changedIds.filter((id) => !returned.has(id) && rowsRef.current.has(id));
+    for (let i = 0; i < missing.length; i += 400) {
+      const chunk = missing.slice(i, i + 400);
+      chunk.forEach((id) => rowsRef.current.delete(id));
+      const refreshed = await api.rowsByIds(chunk);
+      storeRows(refreshed.rows);
+    }
+  }, [storeRows]);
+
   const requested = useRef(new Set<number>());
   const need = useCallback((wanted: number[]) => {
     const missing = wanted.filter((id) => !rowsRef.current.has(id) && !requested.current.has(id));
@@ -205,13 +254,20 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
     }
   }, [storeRows, toast.error]);
 
-  const reloadIds = useCallback(async (keep?: number | null) => {
+  const reloadIds = useCallback(async (keep?: number | null, preserveSelection = false) => {
     try {
       const list = await api.ids(filter, allRecords);
       setIds(list);
       const at = keep != null ? list.indexOf(keep) : -1;
       setIndex(at >= 0 ? at : 0);
-      setSelection(new Set());
+      if (preserveSelection) {
+        const visible = new Set(list);
+        setSelection(previous => new Set([...previous].filter(id => visible.has(id))));
+      } else {
+        setSelection(new Set());
+      }
+      anchor.current = null;
+      return list;
     } catch (e) {
       toast.error(e);
     }
@@ -243,9 +299,9 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
   const treeState = useCallback((id: number, state: number) => {
     const row = rowsRef.current.get(id);
     if (!row) return state;
-    return (palette.items.some((i) => isTrue(row.values[i.flag])) ? ENTERED : 0) | (isTrue(row.values.DeleteFlag) ? DELETED : 0);
+    return (inputPalette.items.some((i) => isTrue(row.values[i.flag])) ? ENTERED : 0) | (isTrue(row.values.DeleteFlag) ? DELETED : 0);
     /* eslint-disable-next-line react-hooks/exhaustive-deps */
-  }, [palette, rowsVersion]);
+  }, [inputPalette, rowsVersion]);
   // Another record of the file may be current (a record tab, a table row); the tree marks the file.
   const treeCurrent = useMemo(() => {
     if (currentId === null || !tree) return null;
@@ -261,6 +317,7 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
     const at = ids.indexOf(id);
     if (at < 0) return;
     setIndex(at);
+    setSelection(new Set());
     if (activate) setView("viewer");
   };
   const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -320,25 +377,48 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
     return () => { cancelled = true; };
   }, [detail?.id, detail?.kind, detail?.exists, toast.error]);
 
+  const guidesReady = guideState?.folder === folder && currentRow != null && detail != null && detailFor === currentId;
+  const folderGuides = guideState?.folder === folder ? guideState : { guides: [], source: null };
+  const selectedGuide = guidesReady && guideEdit && folderGuides.guides.find(g => g.id === guideEdit.id);
+  useEffect(() => { setGuideEdit(null); setDrawing(null); }, [currentId, folder, view, active]);
+  useEffect(() => { if (!showGuides) { setGuideEdit(null); setDrawing(null); } }, [showGuides]);
+
   // ---- per-folder settings (guides, colour) ----------------------------------------------
   useEffect(() => {
     let cancelled = false;
-    api.folderSettings(folder).then((s) => {
+    guideRevision.current++;
+    setGuideState(null);
+    guideQueue.current.then(() => api.folderSettings(folder)).then((s) => {
       if (cancelled) return;
-      setFolderGuides({ guides: (s.guides as Guide[]) ?? [], source: s.guides ? folder : null });
+      setGuideState({ folder, guides: s.guides ?? [], source: s.guidesSource });
       setFolderColor(s.color ?? null);
       setColor(s.color ?? NEUTRAL_COLOR);
-    }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [folder]);
+    }).catch(e => { if (!cancelled) toast.error(e); });
+    return () => { cancelled = true; guideRevision.current++; };
+  }, [folder, toast.error]);
 
-  const saveGuides = async (guides: Guide[]) => {
-    setFolderGuides({ guides, source: folder });
-    try {
-      await api.setFolderSetting(folder, "guides", guides);
-    } catch (e) {
-      toast.error(e);
-    }
+  const saveGuides = (guides: Guide[]) => {
+    if (!guidesReady || project.readOnly) return;
+    const revision = ++guideRevision.current;
+    setGuideState({ folder, guides, source: folder });
+    setSaving(n => n + 1);
+    guideQueue.current = guideQueue.current.then(async () => {
+      try {
+        await api.setFolderSetting(folder, "guides", guides, project.path);
+      } catch (error) {
+        toast.error(error);
+        if (revision !== guideRevision.current) return;
+        try {
+          const stored = await api.folderSettings(folder);
+          if (revision === guideRevision.current) setGuideState({ folder, guides: stored.guides ?? [], source: stored.guidesSource });
+        } catch (reloadError) {
+          if (revision === guideRevision.current) setGuideState(null);
+          toast.error(reloadError);
+        }
+      } finally {
+        setSaving(n => n - 1);
+      }
+    });
   };
 
   // ---- writing --------------------------------------------------------------------------
@@ -354,9 +434,14 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
     setSaving((n) => n + 1);
     try {
       const result = await api.update(fileIds, values);
-      storeRows(result.rows);
-      setCanUndo(result.canUndo);
-      setCanRedo(result.canRedo);
+      setHistoryState(result);
+      await refreshChanges(result.rows, result.changed ? result.undoAction?.fileIds ?? [] : []);
+      if (fileIds.length > 1 && result.changed && result.undoAction) {
+        const actionId = result.undoAction.id;
+        toast.push("success", t("data.bulkDone", { count: fileIds.length }), {
+          label: t("top.undo"), run: () => void historyHandler.current(false, actionId),
+        });
+      }
       if (recordId !== null && fileIds.includes(recordId)) {
         const row = result.rows.find((r) => r.id === recordId);
         if (row) setDetail((d) => (d && d.id === row.id ? { ...d, values: row.values } : d));
@@ -364,10 +449,9 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
     } finally {
       setSaving((n) => n - 1);
     }
-  }, [recordId, storeRows]);
+  }, [recordId, refreshChanges, toast, t]);
 
-  const change = async (values: Record<string, string>, confirmText?: string) => {
-    if (confirmText && !window.confirm(confirmText)) return;
+  const change = async (values: Record<string, string>) => {
     try {
       await write(targets(), values);
     } catch (e) {
@@ -376,18 +460,37 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
     }
   };
 
-  const history = async (redo: boolean) => {
-    const startedOn = currentIdRef.current;
+  const actionName = (action: HistoryAction) => {
+    if (action.kind !== "edit") return t(`history.${action.kind}`, { id: action.eventId });
+    const field = action.fields?.[0];
+    return t("history.edit", { count: action.count, field: field ? flagLabel(field) : t("data.fields") });
+  };
+
+  const history = async (redo: boolean, expectedId?: string) => {
+    if (project.readOnly) return;
     try {
-      const result = redo ? await api.redo() : await api.undo();
-      storeRows(result.rows);
-      setCanUndo(result.canUndo);
-      setCanRedo(result.canRedo);
-      if (currentIdRef.current === startedOn && recordId !== null && result.fileIds.includes(recordId)) loadDetail(recordId);
+      const result = redo ? await api.redo(expectedId) : await api.undo(expectedId);
+      setHistoryState(result);
+      if (!result.action) return;
+      await refreshChanges(result.rows, result.fileIds);
+      if (result.open) setOpenEvents(result.open);
+      if (result.duplicates) setDuplicates(result.duplicates);
+      if (result.action.kind !== "edit") {
+        const at = currentIdRef.current;
+        const list = await reloadIds(at);
+        if (at !== null && list?.includes(at) && at === currentIdRef.current) void loadDetail(at);
+      } else if (recordId !== null && currentIdRef.current === currentId && result.fileIds.includes(recordId)) {
+        void loadDetail(recordId);
+      }
+      toast.push("info", t(redo ? "history.redone" : "history.undone", { action: actionName(result.action) }));
     } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        try { setHistoryState(await api.project()); } catch { /* report the original conflict */ }
+      }
       toast.error(e);
     }
   };
+  historyHandler.current = history;
 
   const copyPrevious = async () => {
     if (index < 1 || currentId === null) return;
@@ -397,7 +500,7 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
       if (!c.standard && c.copyable && !locked.has(c.dataLabel)) values[c.dataLabel] = prev.values[c.dataLabel] ?? "";
     }
     // Palette species and counts are copied too, so a burst of the same animal is one key away.
-    for (const item of palette.items) {
+    for (const item of inputPalette.items) {
       values[item.flag] = prev.values[item.flag] ?? "false";
       if (item.counter) values[item.counter] = prev.values[item.counter] ?? "0";
     }
@@ -433,6 +536,13 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
     storeRows(result.rows);
     setOpenEvents(result.open);
     setDuplicates(result.duplicates);
+    setHistoryState(result);
+    if (result.undoAction?.kind === "delete") {
+      const actionId = result.undoAction.id;
+      toast.push("info", t("history.deleted", { id: result.undoAction.eventId }), {
+        label: t("top.undo"), run: () => void historyHandler.current(false, actionId),
+      });
+    }
     if (result.warning) toast.push("warning", t(result.warning));
     // Rows may have been added or removed (one row per event), so refresh the list and this file.
     await reloadIds(currentIdRef.current);
@@ -442,15 +552,21 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
   const choose = (title: string, options: { value: string; label: string }[]) =>
     new Promise<string | null>((resolve) => setChooser({ title, options, resolve }));
 
+  const canMeasure = view === "viewer" && !!currentDetail && currentDetail.exists &&
+    (currentDetail.kind !== "video" || (videoInfoId === currentDetail.id && !!videoInfo?.available && !!videoInfo.frameTimes?.length));
   const startEvent = async (inside: boolean) => {
-    if (!currentDetail || project.readOnly) return;
+    if (!currentDetail || project.readOnly || !canMeasure) return;
+    setMeasuring(true);
     const row = rowsRef.current.get(currentDetail.id);
-    const on = palette.items.filter((i) => row && isTrue(row.values[i.flag]));
+    const on = inputPalette.items.filter((i) => row && isTrue(row.values[i.flag]));
     // Skip the question only for a file's first event with exactly one species on; afterwards the row's
     // species may just be the previous event's, so always ask.
     let species = on.length === 1 && currentDetail.events.length === 0 ? on[0].flag : null;
-    if (species === null && palette.items.length) {
-      species = await choose(t("event.chooseSpecies"), palette.items.map((i) => ({ value: i.flag, label: flagLabel(i.flag) })));
+    if (species === null && inputPalette.items.length) {
+      species = await choose(t("event.chooseSpecies"), [
+        ...inputPalette.items.map((i) => ({ value: i.flag, label: flagLabel(i.flag) })),
+        { value: "", label: t("event.noCategory") },
+      ]);
       if (species === null) return;
     }
     try {
@@ -462,8 +578,9 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
   };
 
   const endEvent = async (inside: boolean, target?: RestEvent) => {
-    if (!currentDetail || project.readOnly) return;
-    let event = target ?? null;
+    if (!currentDetail || project.readOnly || !canMeasure) return;
+    setMeasuring(true);
+    let event = target ?? openEvents.find((e) => e.id === selectedEvent) ?? null;
     if (!event) {
       if (openEvents.length === 0) {
         toast.push("info", t("event.noneOpen"));
@@ -473,7 +590,7 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
       else {
         const picked = await choose(t("event.chooseOpen"), openEvents.map((e) => ({
           value: String(e.id),
-          label: `${flagLabel(e.species) || "—"} #${e.individual} · ${e.startFile}`
+          label: `${flagLabel(e.species) || t("event.noCategory")} #${e.individual} · ${e.startFile}`
             + (e.start_inside ? ` · ${t("event.fromStart")}` : ` · ${e.entrySeconds ?? ""}s`),
         })));
         if (picked === null) return;
@@ -527,21 +644,24 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
         return { key: e.id, start, end, label: `#${e.individual} ${flagLabel(e.species)}${end === null ? ` · ${t("event.open")}` : ""}`,
                  carriedIn: !startsHere || e.start_inside, carriedOut: !e.open && !endsHere };
       });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [detail, openEvents, videoInfo]);
+  }, [detail, openEvents, videoInfo, flagLabel, t]);
 
   // ---- navigation and keys ----------------------------------------------------------------
-  const go = (delta: number) => setIndex((i) => Math.max(0, Math.min(ids.length - 1, i + delta)));
+  const go = (delta: number) => {
+    setIndex((i) => Math.max(0, Math.min(ids.length - 1, i + delta)));
+    setSelection(new Set());
+    anchor.current = null;
+  };
 
   const toggleSpecies = (key: string) => {
-    const item = palette.items.find((i) => i.key === key);
+    const item = inputPalette.items.find((i) => i.key === key);
     if (!item || project.readOnly) return;
     const ids_ = targets();
     // One file: wait for its record, as the palette buttons do (they are disabled until then).
     if (!ids_.length || (ids_.length === 1 && !currentDetail)) return;
     const row = ids_.length === 1 ? rowsRef.current.get(ids_[0]) ?? null : null;
     const on = row ? !isTrue(row.values[item.flag]) : true;
-    change(speciesChange(palette, row, item.flag, on));
+    change(speciesChange(inputPalette, row, item.flag, on));
   };
 
   useEffect(() => {
@@ -551,12 +671,12 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === "z") {
         e.preventDefault();
-        history(e.shiftKey);
+        history(e.shiftKey, (e.shiftKey ? historyState.redoAction : historyState.undoAction)?.id);
         return;
       }
       if (mod && e.key.toLowerCase() === "y") {
         e.preventDefault();
-        history(true);
+        history(true, historyState.redoAction?.id);
         return;
       }
       if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
@@ -565,6 +685,7 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
         return;
       }
       if (mod || e.altKey) return;
+      if (view !== "viewer" && [".", ",", ">", "<", " ", "c", "[", "]", "s", "e", "g", "b", "a", "f"].includes(e.key.toLowerCase())) return;
       switch (e.key) {
         case "ArrowRight": e.preventDefault(); go(1); break;
         case "ArrowLeft": e.preventDefault(); go(-1); break;
@@ -597,7 +718,7 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
           if (currentRow) change({ DeleteFlag: isTrue(currentRow.values.DeleteFlag) ? "false" : "true" });
           break;
         case "?": setDialog("shortcuts"); break;
-        case "Escape": setDrawing(null); setPop(null); closeMenus(); break;
+        case "Escape": setGuideEdit(null); setDrawing(null); setPop(null); closeMenus(); break;
         default:
           if (/^[0-9]$/.test(e.key)) toggleSpecies(e.key);
       }
@@ -614,25 +735,26 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
   });
 
   // ---- grid selection --------------------------------------------------------------------
-  const pick = (id: number, at: number, e: React.MouseEvent) => {
-    setIndex(at);
-    setSelection((prev) => {
-      if (e.shiftKey && anchor.current !== null) {
-        const a = Math.min(anchor.current, at), b = Math.max(anchor.current, at);
-        return new Set([...prev, ...ids.slice(a, b + 1)]);
-      }
+  const pick = (id: number, at: number, e: React.MouseEvent, toggle = false) => {
+    let next = new Set([id]);
+    if (e.shiftKey && anchor.current !== null) {
+      const a = Math.min(anchor.current, at), b = Math.max(anchor.current, at);
+      next = new Set([...selection, ...ids.slice(a, b + 1)]);
+    } else {
       anchor.current = at;
-      if (e.ctrlKey || e.metaKey) {
-        const next = new Set(prev);
+      if (toggle || e.ctrlKey || e.metaKey) {
+        next = new Set(selection);
         if (next.has(id)) next.delete(id); else next.add(id);
-        return next;
       }
-      return new Set([id]);
-    });
+    }
+    // After deselecting the active tile, keep the inspector on a selected record.
+    const focus = next.size && !next.has(id) ? [...next][next.size - 1] : id;
+    setIndex(ids.indexOf(focus));
+    setSelection(next);
   };
 
   // ---- filters ---------------------------------------------------------------------------
-  const speciesLabels = (row: Row) => palette.items.filter((i) => isTrue(row.values[i.flag])).map((i) => {
+  const speciesLabels = (row: Row) => inputPalette.items.filter((i) => isTrue(row.values[i.flag])).map((i) => {
     const n = i.counter ? row.values[i.counter] : "";
     return flagLabel(i.flag) + (n && n !== "0" && n !== "1" ? ` ×${n}` : "");
   });
@@ -656,26 +778,60 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
   const exportTo = async (kind: "csv" | "events") => {
     closeMenus();
     try {
+      if (info.serverMode) {
+        const query = new URLSearchParams({ projectPath: project.path });
+        const response = await fetch(`/api/export/${kind}/download?${query}`);
+        if (!response.ok) throw new Error(t("csv.failed"));
+        const url = URL.createObjectURL(await response.blob());
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = kind === "csv" ? project.name.replace(/\.ddb$/i, ".csv") : "KemoMichiEvents.csv";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+        toast.push("success", t("csv.downloading", { filename: link.download }));
+        return;
+      }
       const { path } = kind === "csv" ? await api.exportCsv() : await api.exportEvents();
-      toast.push("success", t("csv.done", { path }));
+      toast.push("success", t("csv.done", { path: path.split(/[\\/]/).pop() }), {
+        label: t("csv.openFolder"),
+        run: () => { void api.openExportFolder(project.path).catch(toast.error); },
+      });
     } catch (e) { toast.error(e); }
   };
-  const noEvent = project.readOnly || !currentDetail;
+  const exitTarget = openEvents.find((e) => e.id === selectedEvent) ?? (openEvents.length === 1 ? openEvents[0] : null);
+  const exitLabel = exitTarget
+    ? `#${exitTarget.individual} ${flagLabel(exitTarget.species)} · ${t("event.exit")}`
+    : t("event.exit");
+  const noEvent = project.readOnly || !canMeasure;
   const eventButtons = (
     <>
-      <span className="split">
-        <button type="button" className="btn" disabled={noEvent} onClick={() => startEvent(false)}
-                title={`${t("event.entry")} (S)`}>{t("event.entry")} <kbd>S</kbd></button>
-        <button type="button" className="btn" disabled={noEvent} onClick={() => startEvent(true)}
-                title="Shift+S">{t("event.fromStart")}</button>
-      </span>
-      <span className="split">
-        <button type="button" className="btn" disabled={noEvent} onClick={() => endEvent(false)}
-                title={`${t("event.exit")} (E)`}>{t("event.exit")} <kbd>E</kbd></button>
-        <button type="button" className="btn" disabled={noEvent} onClick={() => endEvent(true)}
-                title="Shift+E">{t("event.toEnd")}</button>
-      </span>
+      <button type="button" className="btn" aria-expanded={measuring} onClick={() => setMeasuring(!measuring)}>
+        {t("event.measure")} {measuring ? "▾" : "▸"}
+      </button>
+      {measuring && <>
+        <span className="split">
+          <button type="button" className={openEvents.length ? "btn" : "btn main"} disabled={noEvent} onClick={() => startEvent(false)}
+                  title={`${t("event.entry")} (S)`}>{t("event.entry")} <kbd>S</kbd></button>
+          <button type="button" className="btn" disabled={noEvent} onClick={() => startEvent(true)}
+                  title="Shift+S">{t("event.fromStart")}</button>
+        </span>
+        <span className="split">
+          <button type="button" className={openEvents.length ? "btn main" : "btn"} disabled={noEvent || !openEvents.length}
+                  onClick={() => endEvent(false, exitTarget ?? undefined)} title={`${exitLabel} (E)`}>{exitLabel} <kbd>E</kbd></button>
+          <button type="button" className="btn" disabled={noEvent || !openEvents.length} onClick={() => endEvent(true, exitTarget ?? undefined)}
+                  title="Shift+E">{t("event.toEnd")}</button>
+        </span>
+      </>}
     </>
+  );
+  const fileNavigation = (
+    <div className="nav">
+      <button className="icon-btn" onClick={() => go(-1)} disabled={index <= 0} aria-label={t("video.prevFile")}><ActionIcon name="previous" /></button>
+      <span className="pos" data-testid="position">{t("viewer.position", { index: total ? index + 1 : 0, total })}</span>
+      <button className="icon-btn" onClick={() => go(1)} disabled={index >= total - 1} aria-label={t("video.nextFile")}><ActionIcon name="next" /></button>
+    </div>
   );
   const selectSegment = (key: number) => {
     setSelectedEvent(key);
@@ -692,10 +848,10 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
         <span className={`tag${saving ? " saving" : ""}`} role="status" data-testid="save-state">
           {project.readOnly ? t("top.readOnly") : saving ? t("top.saving") : t("top.saved")}
         </span>
-        <button className="ib" disabled={!canUndo || project.readOnly} onClick={() => history(false)}
-                aria-label={t("top.undo")} title={`${t("top.undo")} (Ctrl+Z)`}>↶</button>
-        <button className="ib" disabled={!canRedo || project.readOnly} onClick={() => history(true)}
-                aria-label={t("top.redo")} title={`${t("top.redo")} (Ctrl+Shift+Z)`}>↷</button>
+        <button className="ib" disabled={!historyState.canUndo || project.readOnly} onClick={() => history(false, historyState.undoAction?.id)}
+                aria-label={t("top.undo")} title={`${historyState.undoAction ? t("history.undo", { action: actionName(historyState.undoAction) }) : t("top.undo")} (Ctrl+Z)`}><ActionIcon name="undo" /></button>
+        <button className="ib" disabled={!historyState.canRedo || project.readOnly} onClick={() => history(true, historyState.redoAction?.id)}
+                aria-label={t("top.redo")} title={`${historyState.redoAction ? t("history.redo", { action: actionName(historyState.redoAction) }) : t("top.redo")} (Ctrl+Shift+Z)`}><ActionIcon name="redo" /></button>
         <span className="spacer" />
         <span className="anchor">
           <button className="btn main small" aria-haspopup="menu" aria-expanded={exportOpen}
@@ -707,6 +863,8 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
             </div>
           )}
         </span>
+        <button className="ib settings-trigger" aria-label={t("menu.settings")} title={t("menu.settings")}
+                onClick={() => { closeMenus(); setDialog("fields"); }}><ActionIcon name="settings" />{t("menu.settings")}</button>
         <span className="anchor">
           <button className="ib" aria-haspopup="menu" aria-expanded={menuOpen} aria-label={t("top.more")} title={t("top.more")}
                   onClick={() => { setExportOpen(false); setMenuOpen((v) => !v); }}>⋯</button>
@@ -716,7 +874,6 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
               <button role="menuitem" disabled={project.readOnly || !currentDetail || bulkCount > 1} onClick={() => { closeMenus(); void duplicateRecord(); }}>{t("data.duplicate")}</button>
               <button role="menuitem" disabled={project.readOnly} onClick={() => { closeMenus(); setDialog("recognitions"); }}>{t("menu.importRecognitions")}</button>
               <hr />
-              <button role="menuitem" onClick={() => { closeMenus(); setDialog("settings"); }}>{t("menu.settings")}</button>
               <button role="menuitem" onClick={() => { closeMenus(); setDialog("shortcuts"); }}>{t("menu.shortcuts")}</button>
               <button role="menuitem" onClick={() => setLang(lang === "ja" ? "en" : "ja")}>{lang === "ja" ? "English" : "日本語"}</button>
               <hr />
@@ -743,7 +900,7 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
               <button className="icon-btn small" aria-label={t("nav.hide")} title={t("nav.hide")} onClick={() => setLeftHidden(true)}>«</button>
             </div>
             {filesOpen && (
-              <FileTree data={tree} currentId={treeCurrent} stateOf={treeState}
+              <FileTree data={tree} currentId={treeCurrent} stateOf={treeState} showInputState={inputPalette.items.length > 0}
                         storageKey={`kemomichi.tree.${project.path}`} filterFolder={filter.folder}
                         onFilterFolder={(path) => setFilter({ ...filter, folder: path })} onOpen={openFromTree} />
             )}
@@ -768,17 +925,17 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
                    onKeyDown={(e) => e.key === "Enter" && setFilter({ ...filter, text: (e.target as HTMLInputElement).value || undefined })}
                    onBlur={(e) => (e.target.value || undefined) !== filter.text && setFilter({ ...filter, text: e.target.value || undefined })} />
             <div className="chips">
-              {palette.items.map((i) => (
+              {inputPalette.items.map((i) => (
                 <button key={i.flag} className="chip" aria-pressed={(filter.anyTrue ?? []).includes(i.flag)}
                         onClick={() => toggleAny(i.flag)}>{flagLabel(i.flag)}</button>
               ))}
             </div>
             <div className="chips">
-              <button className="chip" aria-pressed={!!filter.allFalse}
+              {(inputPalette.items.length > 0 || filter.allFalse?.length) ? <button className="chip" aria-pressed={!!filter.allFalse}
                       onClick={() => setFilter({ ...filter, anyTrue: undefined,
-                        allFalse: filter.allFalse ? undefined : palette.items.map((i) => i.flag) })}>
+                        allFalse: filter.allFalse ? undefined : inputPalette.items.map((i) => i.flag) })}>
                 {t("filter.unentered")}
-              </button>
+              </button> : null}
               <button className="chip" aria-pressed={filter.deleted === true}
                       onClick={() => setFilter({ ...filter, deleted: filter.deleted ? undefined : true })}>{t("filter.deleted")}</button>
             </div>
@@ -820,11 +977,7 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
               <button aria-pressed={view === "grid"} onClick={() => setView("grid")}>{t("view.grid")}</button>
               <button aria-pressed={view === "table"} onClick={() => setView("table")}>{t("view.table")}</button>
             </div>
-            <div className="nav">
-              <button className="icon-btn" onClick={() => go(-1)} disabled={index <= 0} aria-label={t("video.prevFile")}>←</button>
-              <span className="pos" data-testid="position">{t("viewer.position", { index: total ? index + 1 : 0, total })}</span>
-              <button className="icon-btn" onClick={() => go(1)} disabled={index >= total - 1} aria-label={t("video.nextFile")}>→</button>
-            </div>
+            {view !== "viewer" && fileNavigation}
             {currentRow && <span className="fname" title={currentRow.values.RelativePath} data-testid="file-name">{currentRow.values.File} · {currentRow.values.DateTime}</span>}
           </div>
           {view === "grid" ? (
@@ -861,7 +1014,7 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
                   <button aria-expanded={pop === "color"} onClick={() => setPop((p) => (p === "color" ? null : "color"))}>
                     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" /><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2" /></svg>{t("viewer.color")}
                   </button>
-                  <button aria-expanded={pop === "guide"} onClick={() => setPop((p) => (p === "guide" ? null : "guide"))}>
+                  <button aria-expanded={pop === "guide"} onClick={() => { setGuideEdit(null); setDrawing(null); setPop(p => p === "guide" ? null : "guide"); }}>
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18L21 6" /><circle cx="3" cy="18" r="1.5" /><circle cx="21" cy="6" r="1.5" /></svg>{t("viewer.guides")}
                   </button>
                   {project.hasRecognitions && (
@@ -882,10 +1035,12 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
                         guides={folderGuides.guides} showGuides={showGuides}
                         detections={detail?.detections ?? []} showBoxes={showBoxes} boxThreshold={threshold}
                         categoryLabel={categoryLabel}
-                        drawing={drawing}
+                        drawing={guidesReady ? drawing : null}
+                        guideEdit={selectedGuide && showGuides && !project.readOnly ? guideEdit : null}
+                        onGuideEdited={edited => saveGuides(folderGuides.guides.map(g => g.id === edited.id ? edited : g))}
                         onDrawn={(shape, points) => {
                           const name = `${t(`guide.${shape}`)} ${folderGuides.guides.length + 1}`;
-                          saveGuides([...folderGuides.guides, { id: crypto.randomUUID?.() ?? String(Date.now()), shape, points, name, color: "#FFFFFF", width: 2 }]);
+                          saveGuides([...folderGuides.guides, { id: crypto.randomUUID?.() ?? String(Date.now()), shape, points, name, color: "#FFFFFF", width: 1 }]);
                           setDrawing(null);
                         }}
                         videoInfo={videoInfoId === detail?.id ? videoInfo : null}
@@ -911,23 +1066,32 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
                                 } catch (e) { toast.error(e); }
                               }} />
                 )}
+                {selectedGuide && guideEdit && showGuides && <div className="guide-editbar" role="group" aria-label={t("guide.edit")}>
+                  <strong title={selectedGuide.name}>{selectedGuide.name}</strong>
+                  {(["vertex", "move", "rotate"] as const).map(mode =>
+                    <button key={mode} className="chip" aria-pressed={guideEdit.mode === mode}
+                      onClick={() => setGuideEdit({id: selectedGuide.id, mode})}>{t(`guide.${mode}`)}</button>)}
+                  <button className="btn small" onClick={() => setGuideEdit(null)}>{t("guide.finish")}</button>
+                </div>}
                 {pop === "guide" && (
                   <GuidePanel guides={folderGuides.guides}
                               inheritedFrom={folderGuides.source !== null && folderGuides.source !== folder ? folderGuides.source : null}
-                              drawing={drawing} onDraw={setDrawing} show={showGuides} onShow={setShowGuides}
+                              drawing={drawing} onDraw={shape => { setGuideEdit(null); setShowGuides(true); setDrawing(shape); if (shape) setPop(null); }}
+                              onEdit={id => { setDrawing(null); setShowGuides(true); setGuideEdit({id, mode: "vertex"}); setPop(null); }}
+                              show={showGuides} onShow={setShowGuides}
                               onClose={() => setPop(null)}
-                              onChange={saveGuides} readOnly={project.readOnly} />
+                              onChange={saveGuides} readOnly={project.readOnly || !guidesReady} />
                 )}
               </div>
               {detail?.kind === "video" && videoInfo && videoInfo.available !== false ? (
                 <FrameTransport viewerRef={viewerRef} frameTimes={frameTimes} exact={!!videoInfo.exactTimes}
                                 segments={segments} selected={selectedEvent} onSelect={selectSegment}
                                 playbackRate={playbackRate} onPlaybackRateChange={setPlaybackRate}
-                                onPrevFile={() => go(-1)} onNextFile={() => go(1)} canPrev={index > 0} canNext={index < total - 1}
+                                fileNavigation={fileNavigation}
                                 eventButtons={eventButtons} />
               ) : (
                 <Transport message={detail?.kind === "video" ? (videoInfo?.available === false ? t("video.noFfmpeg") : t("video.loading")) : undefined}
-                           onPrevFile={() => go(-1)} onNextFile={() => go(1)} canPrev={index > 0} canNext={index < total - 1}
+                           fileNavigation={fileNavigation}
                            eventButtons={eventButtons} />
               )}
             </>
@@ -935,7 +1099,7 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
         </main>
 
         <aside className="pane right" aria-label={t("data.record")}>
-          <div className="ph">{t("data.record")}{currentRow && <span className="cnt" title={currentRow.values.RelativePath}>{currentRow.values.File}</span>}</div>
+          <div className="ph">{bulkCount > 1 ? t("data.bulk", { count: bulkCount }) : t("data.record")}{bulkCount <= 1 && currentRow && <span className="cnt" title={currentRow.values.RelativePath}>{currentRow.values.File}</span>}</div>
           {currentDetail && bulkCount <= 1 && (
             <div className="rtabs" role="tablist" aria-label={t("data.record")}>
               {records.map((id, i) => (
@@ -948,19 +1112,20 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
             </div>
           )}
           <DataPanel controls={controls} row={currentDetail ? { id: currentDetail.id, values: currentDetail.values } : null}
-                     palette={palette} locked={locked} readOnly={project.readOnly} bulkCount={bulkCount}
+                     palette={namedPalette} locked={locked} readOnly={project.readOnly} bulkCount={bulkCount}
+                     onConfigureButtons={() => setDialog("species")} onConfigureFields={() => setDialog("fields")}
+                     pinnedFields={Array.isArray(project.settings.pinnedFields) ? project.settings.pinnedFields : []}
                      onChange={change} onCopyPrevious={copyPrevious} canCopyPrevious={index > 0}
-                     onNext={() => go(1)} canNext={index < total - 1}
-                     afterSpecies={currentDetail && bulkCount <= 1 && (
-                       <EventPanel fileId={currentDetail.sameFileRows[0] ?? currentDetail.id} sameFileRows={currentDetail.sameFileRows}
+                     afterButtons={view === "viewer" && measuring && currentDetail && bulkCount <= 1 && (
+                       <EventPanel onConfigure={() => setDialog("events")} fileId={currentDetail.sameFileRows[0] ?? currentDetail.id} sameFileRows={currentDetail.sameFileRows}
                                    events={currentDetail.events}
-                                   openEvents={openEvents} speciesLabel={flagLabel} palette={palette.items}
+                                   openEvents={openEvents} speciesLabel={flagLabel} palette={inputPalette.items}
                                    configured={Object.entries(project.eventColumns ?? {}).some(([k, v]) =>
                                      ["speciesName", "individual", "entry", "exit", "exitFile", "startInside", "endInside", "duration"].includes(k) && !!v)}
                                    readOnly={project.readOnly}
                                    selected={selectedEvent}
                                    onSelect={(e) => { setSelectedEvent(e.id); jumpEvent(e, "start"); }}
-                                   onDelete={(id) => { if (window.confirm(t("event.confirmDelete"))) eventAction(() => api.deleteEvent(id)); }}
+                                   onDelete={(id) => eventAction(() => api.deleteEvent(id))}
                                    onJump={jumpEvent} onEnd={(e, inside) => endEvent(inside, e)}
                                    onReopen={(e) => eventAction(() => api.changeEvent(e.id, { reopen: true }))}
                                    onSpecies={(e, species) => eventAction(() => api.changeEvent(e.id, { species }))}
@@ -969,9 +1134,19 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
         </aside>
       </div>
 
-      {dialog === "settings" && (
-        <SettingsDialog project={project} palette={palette} onClose={() => setDialog(null)}
-                        onProject={(p) => { setProject(p); rowsRef.current.clear(); setRowsVersion((v) => v + 1); reloadIds(currentId); }} />
+      {(dialog === "fields" || dialog === "species" || dialog === "events") && (
+        <SettingsDialog initialSection={dialog} project={project} palette={palette} onClose={() => setDialog(null)}
+                        onProject={(p) => {
+                          if (dialog === "fields") {
+                            const added = p.controls.find(c => c.visible && !controls.some(old => old.dataLabel === c.dataLabel));
+                            if (added) addedField.current = added.dataLabel;
+                          }
+                          setProject(p);
+                          rowsRef.current.clear();
+                          setRowsVersion(v => v + 1);
+                          void reloadIds(currentId, true);
+                          void loadDetail(currentDetail?.id ?? currentId);
+                        }} />
       )}
       {dialog === "shortcuts" && <ShortcutsDialog onClose={() => setDialog(null)} />}
       {chooser && (
@@ -988,11 +1163,11 @@ export function Workspace({ info, project, setProject, active, onOpenProject }: 
 
 /** Keeps its own frame state so the rest of the workspace does not re-render on every frame. */
 function FrameTransport({ viewerRef, frameTimes, exact, segments, selected, onSelect, playbackRate, onPlaybackRateChange,
-                          onPrevFile, onNextFile, canPrev, canNext, eventButtons }: {
+                          fileNavigation, eventButtons }: {
   viewerRef: React.RefObject<ViewerHandle>; frameTimes: number[]; exact: boolean; segments: Segment[];
   selected: number | null; onSelect: (key: number) => void;
   playbackRate: number; onPlaybackRateChange: (rate: number) => void;
-  onPrevFile: () => void; onNextFile: () => void; canPrev: boolean; canNext: boolean; eventButtons: React.ReactNode;
+  fileNavigation: React.ReactNode; eventButtons: React.ReactNode;
 }) {
   const [frame, setFrame] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -1009,7 +1184,7 @@ function FrameTransport({ viewerRef, frameTimes, exact, segments, selected, onSe
     return () => cancelAnimationFrame(raf);
   }, [viewerRef]);
   return (
-    <Transport onPrevFile={onPrevFile} onNextFile={onNextFile} canPrev={canPrev} canNext={canNext} eventButtons={eventButtons}
+    <Transport fileNavigation={fileNavigation} eventButtons={eventButtons}
                video={{
                  frame, total: frameTimes.length, frameTimes, segments, exact, selected, onSelect,
                  playbackRate, onPlaybackRateChange, isPlaying,

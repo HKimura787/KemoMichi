@@ -61,3 +61,24 @@ def test_csv_download_uses_the_ddb_name(demo):
             assert f'filename="{demo.stem}.csv"' in response.headers["content-disposition"]
     finally:
         app.state.workspace.close()
+
+def test_desktop_history_survives_new_server_and_keeps_mode_and_position(tmp_path, demo):
+    first = create_app(ServerConfig(desktop_directory=tmp_path, port=18001))
+    with TestClient(first) as client:
+        assert client.get("/api/info").json()["desktopHistory"]
+        assert client.post("/api/project/open", json={"path": str(demo)}).status_code == 200
+        position = dict(fileId=2, frame=4, filter={"folder": "CamA"}, view="viewer", ordinal=2, visible=14)
+        assert client.put("/api/review-position", json=dict(expectedPath=str(demo), **position)).status_code == 200
+        assert client.post("/api/project/open", json={"path": str(demo), "readOnly": True}).status_code == 200
+    first.state.workspace.close()
+    second = create_app(ServerConfig(desktop_directory=tmp_path, port=18002))
+    with TestClient(second) as client:
+        entry, = client.get("/api/recent").json()
+        assert entry["path"] == str(demo)
+        assert entry["readOnly"] is True
+        assert entry["position"] == position
+        assert client.delete("/api/recent", params={"path": str(demo)}).json() == []
+        assert demo.exists()
+    with TestClient(create_app(ServerConfig(roots=[tmp_path]))) as client:
+        assert client.get("/api/info").json()["desktopHistory"] is False
+        assert client.get("/api/recent").status_code == 404

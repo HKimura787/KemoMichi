@@ -18,11 +18,12 @@ function loadExpanded(storageKey: string): Set<string> {
  * Folders and their files, as in an editor's explorer: a folder opens and closes, a file is
  * shown when picked, and the file on screen stays marked and in view.
  */
-export function FileTree({ data, currentId, stateOf, storageKey, filterFolder, onFilterFolder, onOpen }: {
+export function FileTree({ data, currentId, stateOf, showInputState, storageKey, filterFolder, onFilterFolder, onOpen }: {
   data: TreeData | null;
   currentId: number | null;
   /** Fresher state bits for a file the page has loaded (see tree.ts). */
   stateOf: (id: number, state: number) => number;
+  showInputState: boolean;
   storageKey: string;
   filterFolder?: string;
   onFilterFolder: (path: string | undefined) => void;
@@ -116,7 +117,8 @@ export function FileTree({ data, currentId, stateOf, storageKey, filterFolder, o
           const cls = "trow" + (row.key === activeKey ? " cursor" : "");
           if (row.kind === "folder") {
             const narrowed = filterFolder === row.path;
-            const count = t("tree.folderCount", { entered: row.entered, total: row.total });
+            const count = showInputState ? t("tree.folderCount", { entered: row.entered, total: row.total })
+              : t("filter.count", { count: row.total });
             const here = row.hasCurrent && !row.open ? " · " + t("tree.holdsCurrent") : "";
             return (
               <div key={row.key} id={rowDomId(row.key)} role="treeitem" aria-level={row.depth + 1} aria-expanded={row.open}
@@ -132,22 +134,23 @@ export function FileTree({ data, currentId, stateOf, storageKey, filterFolder, o
                   <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M1.5 2.5h13L9.5 8.6v4.4l-3 1.5V8.6z" fill="currentColor" /></svg>
                 </button>
                 <span className="n" title={count}>
-                  {row.entered}/{row.total}
+                  {showInputState ? `${row.entered}/${row.total}` : row.total}
                 </span>
               </div>
             );
           }
-          const state = row.deleted ? t("tree.deleted") : row.entered ? t("tree.entered") : t("tree.unentered");
+          const inputState = showInputState ? t(row.entered ? "tree.entered" : "tree.unentered") : "";
+          const state = row.deleted ? t("tree.deleted") : inputState;
           return (
             <div key={row.key} id={rowDomId(row.key)} role="treeitem" aria-level={row.depth + 1}
                  aria-posinset={row.pos} aria-setsize={row.size}
                  aria-current={row.current ? "true" : undefined} aria-selected={row.current}
-                 aria-label={`${row.name} (${state})`}
+                 aria-label={state ? `${row.name} (${state})` : row.name}
                  className={cls + " file" + (row.current ? " current" : "") + (row.deleted ? " deleted" : "")}
-                 style={style} title={`${row.name} · ${state}`}
+                 style={style} title={state ? `${row.name} · ${state}` : row.name}
                  onClick={() => { setCursor(row.key); onOpen(row.id, false); }}
                  onDoubleClick={() => onOpen(row.id, true)}>
-              <span className={"dot" + (row.entered ? " on" : "")} aria-hidden="true" />
+              {showInputState && <span className={"dot" + (row.entered ? " on" : "")} aria-hidden="true" />}
               <span className="nm">{row.name}</span>
               {row.records > 1 && <span className="rec" title={t("tree.records", { count: row.records })}>×{row.records}</span>}
             </div>

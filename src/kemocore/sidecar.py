@@ -66,6 +66,8 @@ def sidecar_path(ddb_path: Path) -> Path:
 
 
 class Sidecar:
+    schema = "main"
+
     def __init__(self, ddb_path: Path, read_only: bool = False):
         self.path = sidecar_path(ddb_path)
         self.lock = threading.RLock()
@@ -112,19 +114,23 @@ class Sidecar:
 
     def get(self, key: str, default=None):
         with self.lock:
-            row = self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            row = self.conn.execute(f"SELECT value FROM {self.schema}.settings WHERE key = ?", (key,)).fetchone()
         return json.loads(row[0]) if row else default
 
     def set(self, key: str, value) -> None:
         with self.lock, self.conn:
-            self.conn.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, json.dumps(value, ensure_ascii=False)))
+            self.conn.execute(f"INSERT OR REPLACE INTO {self.schema}.settings VALUES (?, ?)", (key, json.dumps(value, ensure_ascii=False)))
 
     def all_settings(self) -> dict:
         with self.lock:
             return {r[0]: json.loads(r[1]) for r in self.conn.execute("SELECT key, value FROM settings")}
 
     def get_folder(self, folder: str, key: str, default=None, inherit: bool = True):
-        """A folder setting; with `inherit`, the nearest parent folder's value applies."""
+        value, source = self.folder_setting_with_source(folder, key, inherit)
+        return value if source is not None else default
+
+    def folder_setting_with_source(self, folder: str, key: str, inherit: bool = True):
+        """Return the value and the folder that owns it. The project root is the empty string."""
         folder = folder.strip("\\")
         candidates = [folder]
         if inherit:
@@ -135,8 +141,8 @@ class Sidecar:
                 row = self.conn.execute("SELECT value FROM folder_settings WHERE folder = ? AND key = ?",
                                         (candidate, key)).fetchone()
                 if row:
-                    return json.loads(row[0])
-        return default
+                    return json.loads(row[0]), candidate
+        return None, None
 
     def set_folder(self, folder: str, key: str, value) -> None:
         with self.lock, self.conn:
@@ -150,7 +156,7 @@ class Sidecar:
 
     def events(self, where: str = "", params: tuple = ()) -> list[dict]:
         with self.lock:
-            rows = self.conn.execute(f"SELECT * FROM events {where} ORDER BY id", params).fetchall()
+            rows = self.conn.execute(f"SELECT * FROM {self.schema}.events {where} ORDER BY id", params).fetchall()
         return [_event(r) for r in rows]
 
     def event(self, event_id: int) -> dict | None:
@@ -180,30 +186,30 @@ class Sidecar:
         with self.lock, self.conn:
             if data.get("id"):
                 self.conn.execute(
-                    f"UPDATE events SET {', '.join(f'{c} = ?' for c in _EVENT_COLUMNS)}, updated_at = ? WHERE id = ?",
+                    f"UPDATE {self.schema}.events SET {', '.join(f'{c} = ?' for c in _EVENT_COLUMNS)}, updated_at = ? WHERE id = ?",
                     values + [now, data["id"]])
                 event_id = data["id"]
             else:
                 if not values[_EVENT_COLUMNS.index("individual")]:
                     values[_EVENT_COLUMNS.index("individual")] = str(self._next_individual())
                 cur = self.conn.execute(
-                    f"INSERT INTO events ({', '.join(_EVENT_COLUMNS)}, created_at, updated_at) "
+                    f"INSERT INTO {self.schema}.events ({', '.join(_EVENT_COLUMNS)}, created_at, updated_at) "
                     f"VALUES ({', '.join('?' for _ in _EVENT_COLUMNS)}, ?, ?)", values + [now, now])
                 event_id = cur.lastrowid
         return self.event(event_id)
 
     def _next_individual(self) -> int:
         """Project-wide running number for new events; never reused, so IDs stay unique."""
-        row = self.conn.execute("SELECT value FROM meta WHERE key = 'next_individual'").fetchone()
-        used = [int(r[0]) for r in self.conn.execute("SELECT individual FROM events") if str(r[0]).isdigit()]
+        row = self.conn.execute(f"SELECT value FROM {self.schema}.meta WHERE key = 'next_individual'").fetchone()
+        used = [int(r[0]) for r in self.conn.execute(f"SELECT individual FROM {self.schema}.events") if str(r[0]).isdigit()]
         number = max([int(row[0]) if row else 1] + [u + 1 for u in used])
-        self.conn.execute("INSERT OR REPLACE INTO meta VALUES ('next_individual', ?)", (str(number + 1),))
+        self.conn.execute(f"INSERT OR REPLACE INTO {self.schema}.meta VALUES ('next_individual', ?)", (str(number + 1),))
         return number
 
     def delete_event(self, event_id: int) -> dict | None:
         existing = self.event(event_id)
         with self.lock, self.conn:
-            self.conn.execute("DELETE FROM events WHERE id = ?", (event_id,))
+            self.conn.execute(f"DELETE FROM {self.schema}.events WHERE id = ?", (event_id,))
         return existing
 
     # file_rest ------------------------------------------------------------------------------
@@ -239,7 +245,7 @@ class Sidecar:
     def duplicates_of(self, source_id: int) -> list[int]:
         with self.lock:
             return [r[0] for r in self.conn.execute(
-                "SELECT row_id FROM duplicate_rows WHERE source_id = ? ORDER BY row_id", (source_id,))]
+                f"SELECT row_id FROM {self.schema}.duplicate_rows WHERE source_id = ? ORDER BY row_id", (source_id,))]
 
     def is_duplicate(self, row_id: int) -> bool:
         with self.lock:
@@ -251,11 +257,11 @@ class Sidecar:
 
     def add_duplicate(self, row_id: int, source_id: int) -> None:
         with self.lock, self.conn:
-            self.conn.execute("INSERT OR REPLACE INTO duplicate_rows VALUES (?, ?)", (row_id, source_id))
+            self.conn.execute(f"INSERT OR REPLACE INTO {self.schema}.duplicate_rows VALUES (?, ?)", (row_id, source_id))
 
     def remove_duplicates(self, row_ids: list[int]) -> None:
         with self.lock, self.conn:
-            self.conn.executemany("DELETE FROM duplicate_rows WHERE row_id = ?", [(r,) for r in row_ids])
+            self.conn.executemany(f"DELETE FROM {self.schema}.duplicate_rows WHERE row_id = ?", [(r,) for r in row_ids])
 
 
 def _event(row: sqlite3.Row) -> dict:

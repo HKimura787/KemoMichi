@@ -1,7 +1,22 @@
+import { updateRecentPosition } from "./recent";
 import type { TreeData } from "./tree";
-import type { FileDetail, Filter, Info, Project, ReviewPosition, RestEvent, Row, TemplateConfirmation, TemplateDraft, TemplatePreview, VideoInfo } from "./types";
+import type { ColorAdjust, Guide, HistoryAction, HistoryState, FileDetail, Filter, Info, Project, RecentProject, ReviewPosition, RestEvent, Row, TemplateConfirmation, TemplateDraft, TemplatePreview, VideoInfo } from "./types";
 
-export interface EventResult {
+export interface HistoryResult extends HistoryState {
+  action: HistoryAction | null;
+  fileIds: number[];
+  rows: Row[];
+  open?: RestEvent[];
+  duplicates?: Record<string, number>;
+}
+
+interface FolderSettings {
+  guides: Guide[] | null;
+  guidesSource: string | null;
+  color: ColorAdjust | null;
+}
+
+export interface EventResult extends HistoryState {
   event: RestEvent | null;
   open: RestEvent[];
   rows: Row[];
@@ -38,6 +53,9 @@ const q = (filter: Filter) => encodeURIComponent(JSON.stringify(filter));
 
 export const api = {
   info: () => request<Info>("GET", "/api/info"),
+  recent: () => request<RecentProject[]>("GET", "/api/recent"),
+  forgetRecent: (path: string) => request<RecentProject[]>("DELETE", `/api/recent?path=${encodeURIComponent(path)}`),
+  sample: () => request<{ id: string }>("POST", "/api/project/sample"),
   browse: (path: string) =>
     request<{ path: string; parent: string | null; dirs: { name: string; path: string }[];
       files: { name: string; path: string; kind: string }[];
@@ -47,6 +65,7 @@ export const api = {
     const response = await fetch("/api/review-position", { method: "PUT", keepalive,
       headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expectedPath, ...position }) });
     if (!response.ok) throw new ApiError("error.unexpected", {}, response.status);
+    updateRecentPosition(expectedPath, position);
   },
   open: (path: string, readOnly = false) => request<Project>("POST", "/api/project/open", { path, readOnly }),
   close: () => request("POST", "/api/project/close"),
@@ -54,6 +73,8 @@ export const api = {
     request<TemplatePreview>("GET", `/api/template?${new URLSearchParams({ path, folder })}`),
   validateTemplate: (folder: string, template: string, draft: TemplateDraft) =>
     request<TemplateConfirmation>("POST", "/api/template/validate", { folder, template, draft }),
+  createBlank: (folder: string, name: string) =>
+    request<{ id: string }>("POST", "/api/project/create", { folder, name, blank: true }),
   create: (folder: string, template: string | null, demo = false, draft?: TemplateDraft) =>
     request<{ id: string }>("POST", "/api/project/create", { folder, template, demo, draft }),
   job: (id: string) => request<{ status: string; done: number; total: number; error: any; result: any }>(
@@ -66,25 +87,28 @@ export const api = {
   tree: (filter: Filter, records = false) => request<TreeData>("GET", `/api/files/tree?filter=${q(filter)}&records=${records}`),
   file: (id: number) => request<FileDetail>("GET", `/api/files/${id}`),
   update: (ids: number[], values: Record<string, unknown>) =>
-    request<{ changed: number; rows: Row[]; canUndo: boolean; canRedo: boolean }>("PATCH", "/api/files", { ids, values }),
-  undo: () => request<{ fileIds: number[]; rows: Row[]; canUndo: boolean; canRedo: boolean }>("POST", "/api/undo"),
-  redo: () => request<{ fileIds: number[]; rows: Row[]; canUndo: boolean; canRedo: boolean }>("POST", "/api/redo"),
-  setSetting: (key: string, value: unknown) =>
-    request<{ settings: Project["settings"]; lockedColumns: string[] }>("PUT", `/api/settings/${key}`, { value }),
+    request<HistoryState & { changed: number; rows: Row[] }>("PATCH", "/api/files", { ids, values }),
+  undo: (expectedId?: string) => request<HistoryResult>("POST", "/api/undo", expectedId ? { expectedId } : undefined),
+  redo: (expectedId?: string) => request<HistoryResult>("POST", "/api/redo", expectedId ? { expectedId } : undefined),
+  setSetting: (key: string, value: unknown, expectedPath: string) =>
+    request<{ settings: Project["settings"]; lockedColumns: string[] }>("PUT", `/api/settings/${key}`, { value, expectedPath }),
   folderSettings: (folder: string) =>
-    request<{ guides: any; color: any }>("GET", `/api/folder-settings?folder=${encodeURIComponent(folder)}`),
-  setFolderSetting: (folder: string, key: string, value: unknown) =>
-    request("PUT", "/api/folder-settings", { folder, key, value }),
+    request<FolderSettings>("GET", `/api/folder-settings?folder=${encodeURIComponent(folder)}`),
+  setFolderSetting: (folder: string, key: string, value: unknown, expectedPath?: string) =>
+    request<FolderSettings>("PUT", "/api/folder-settings", { folder, key, value, expectedPath }),
   paletteSuggest: () => request<Project["settings"]["palette"]>("GET", "/api/palette/suggest"),
-  speciesCounters: (flags: string[], labelSuffix: string) =>
-    request<Project & { templateUpdated: boolean }>("POST", "/api/template/species-counters", { flags, labelSuffix }),
-  addSpecies: (name: string, counter: boolean, countSuffix: string) =>
+  speciesCounters: (flags: string[], labelSuffix: string, expectedPath: string) =>
+    request<Project & { templateUpdated: boolean }>("POST", "/api/template/species-counters", { flags, labelSuffix, expectedPath }),
+  addRecordField: (name: string, kind: "Note" | "Counter" | "DecimalAny" | "Flag" | "FixedChoice", choices: string[], expectedPath: string) =>
+    request<Project & { templateUpdated: boolean }>("POST", "/api/template/record-field", { name, kind, choices, expectedPath }),
+  addSpecies: (name: string, counter: boolean, countSuffix: string, expectedPath: string) =>
     request<Project & { templateUpdated: boolean; added: { flag: string; counter: string | null } }>(
-      "POST", "/api/template/species", { name, counter, countSuffix }),
-  addEventColumns: (keys: string[], labels: Record<string, string>) =>
+      "POST", "/api/template/species", { name, counter, countSuffix, expectedPath }),
+  addEventColumns: (keys: string[], labels: Record<string, string>, expectedPath: string) =>
     request<Project & { templateUpdated: boolean; added: Record<string, string> }>(
-      "POST", "/api/template/event-columns", { keys, labels }),
+      "POST", "/api/template/event-columns", { keys, labels, expectedPath }),
   importRecognitions: (path: string) => request<{ report: any }>("POST", "/api/recognitions/import", { path }),
+  openExportFolder: (projectPath: string) => request("POST", "/api/export/open-folder", { projectPath }),
   exportCsv: () => request<{ path: string }>("POST", "/api/export/csv", {}),
   saveCapture: (fileId: number, filename: string, image: string) =>
     request<{ path: string; filename: string; relative: string }>("POST", "/api/capture", { fileId, filename, image }),

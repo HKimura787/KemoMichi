@@ -5,7 +5,7 @@ import { NEUTRAL_COLOR } from "./Viewer";
 
 export type TimeUnit = "seconds" | "frames";
 
-/** "2.4 秒 → 11.2 秒" style summary of an event's entry and exit (design: 滞在). */
+/** "2.4 秒 → 11.2 秒" style summary of an interval’s start and end. */
 export function eventSpan(e: RestEvent, unit: TimeUnit, t: (k: string, p?: Record<string, string | number>) => string) {
   const at = (inside: boolean, seconds: string | null, frame: number | null, file: string | null, start: boolean) => {
     if (inside) return start ? t("event.fromStart") : t("event.toEnd");
@@ -30,13 +30,14 @@ export function eventLength(e: RestEvent, unit: TimeUnit, t: (k: string, p?: Rec
 }
 
 export function EventPanel({ fileId, sameFileRows, events, openEvents, speciesLabel, configured, readOnly, selected,
-                            onSelect, onDelete, onJump, onEnd, onReopen, onSpecies, onIndividual, palette }: {
+                            onSelect, onDelete, onJump, onEnd, onReopen, onSpecies, onIndividual, palette, onConfigure }: {
   fileId: number;
   sameFileRows: number[];
   events: RestEvent[];
   openEvents: RestEvent[];
   speciesLabel: (flag: string) => string;
   configured: boolean;
+  onConfigure: () => void;
   readOnly: boolean;
   selected: number | null;
   onSelect: (e: RestEvent) => void;
@@ -65,7 +66,7 @@ export function EventPanel({ fileId, sameFileRows, events, openEvents, speciesLa
           <button type="button" aria-pressed={unit === "frames"} onClick={() => setUnit("frames")}>{t("unit.frames")}</button>
         </div>
       </div>
-      {!configured && <p className="warn">! {t("event.noColumns")}</p>}
+      {!configured && !readOnly && <button className="btn small" onClick={onConfigure}>{t("event.configure")}</button>}
       <div className="evs">
         {list.length === 0 && <span className="note">{t("rest.none")}</span>}
         {list.map((e) => (
@@ -99,7 +100,7 @@ function EventRow({ e, unit, t, readOnly, palette, speciesLabel, current, carrie
     return () => { window.removeEventListener("mousedown", close); window.removeEventListener("keydown", esc); };
   }, [menuOpen, onMenu]);
   const act = (fn: () => void) => () => { onMenu(false); fn(); };
-  const name = speciesLabel(e.species) || "—";
+  const name = speciesLabel(e.species) || t("event.noCategory");
   return (
     <div ref={ref} className={`ev${e.open ? " open" : ""}`} aria-current={current} data-testid={`event-${e.id}`}>
       <span className="id">#{e.individual || "?"}</span>
@@ -115,7 +116,8 @@ function EventRow({ e, unit, t, readOnly, palette, speciesLabel, current, carrie
           <div className="row">
             <select value={e.species} disabled={readOnly} aria-label={t("data.species")}
                     onChange={(ev) => onSpecies(ev.target.value)}>
-              <option value="">—</option>
+              <option value="">{t("event.noCategory")}</option>
+              {e.species && !palette.some((p) => p.flag === e.species) && <option value={e.species}>{name}</option>}
               {palette.map((p) => <option key={p.flag} value={p.flag}>{speciesLabel(p.flag)}</option>)}
             </select>
             <input type="text" defaultValue={e.individual} key={`${e.id}-${e.individual}`} disabled={readOnly}
@@ -181,10 +183,11 @@ export function ColorPanel({ value, onChange, onSaveFolder, onClearFolder, hasFo
 
 const SHAPES: ShapeKind[] = ["line", "triangle", "rect", "polygon", "circle"];
 
-export function GuidePanel({ guides, inheritedFrom, drawing, onDraw, onChange, readOnly, show, onShow, onClose }: {
+export function GuidePanel({ guides, inheritedFrom, drawing, onDraw, onEdit, onChange, readOnly, show, onShow, onClose }: {
   guides: Guide[];
   inheritedFrom: string | null;
   drawing: ShapeKind | null;
+  onEdit: (id: string) => void;
   onDraw: (shape: ShapeKind | null) => void;
   onChange: (guides: Guide[]) => void;
   readOnly: boolean;
@@ -220,6 +223,7 @@ export function GuidePanel({ guides, inheritedFrom, drawing, onDraw, onChange, r
                     onChange={(e) => onChange(guides.map((x, j) => (j === i ? { ...x, width: Number(e.target.value) } : x)))}>
               {[1, 2, 3, 4, 6].map((w) => <option key={w} value={w}>{w}px</option>)}
             </select>
+            <button className="btn small" disabled={readOnly} title={g.name} aria-label={t("guide.editNamed", {name:g.name})} onClick={() => onEdit(g.id)}>{t("guide.edit")}</button>
             <button className="btn small" disabled={readOnly} onClick={() => onChange(guides.filter((_, j) => j !== i))}>
               {t("guide.delete")}
             </button>

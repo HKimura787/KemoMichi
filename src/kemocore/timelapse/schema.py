@@ -79,11 +79,15 @@ def template_row_values(control: Control) -> tuple:
     )
 
 
-INSERT_TEMPLATE_ROW = (
-    f"INSERT INTO {C.TEMPLATE_TABLE} (ControlOrder, SpreadsheetOrder, Type, DefaultValue, Label, "
-    "DataLabel, Tooltip, Visible, List, ExportToCSV, TXTBOXWIDTH, Copyable) "
-    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
-)
+def insert_template_row(schema: str) -> str:
+    return (
+        f"INSERT INTO {q(schema)}.{C.TEMPLATE_TABLE} (ControlOrder, SpreadsheetOrder, Type, DefaultValue, Label, "
+        "DataLabel, Tooltip, Visible, List, ExportToCSV, TXTBOXWIDTH, Copyable) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
+    )
+
+
+INSERT_TEMPLATE_ROW = insert_template_row("main")
 
 
 def sqlite_uri(path, mode: str = "ro") -> str:
