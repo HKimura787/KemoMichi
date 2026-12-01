@@ -146,7 +146,7 @@ class DesktopServer:
         self.socket.bind(("127.0.0.1", 0))
         port = self.socket.getsockname()[1]
         self.url = f"http://127.0.0.1:{port}/_desktop/launch?token={self.token}"
-        self.app = create_app(ServerConfig(port=port))
+        self.app = create_app(ServerConfig(port=port, desktop_directory=self.directory))
         wrapped = DesktopSession(self.app, port, self.token)
 
         async def session_app(scope, receive, send):

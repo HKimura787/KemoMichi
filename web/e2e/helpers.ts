@@ -29,9 +29,13 @@ export function freshProject(): string {
 
 /** Opens a project from the start screen by typing its path. */
 export async function openByPath(page: Page, ddb: string, { readOnly = false } = {}) {
-  await page.getByRole("textbox", { name: "データファイル（.ddb）のパス" }).fill(ddb);
+  await page.getByRole("button", { name: "プロジェクトを開く", exact: true }).click();
   if (readOnly) await page.getByRole("checkbox", { name: "読み取り専用" }).check();
-  await page.getByRole("button", { name: "開く", exact: true }).click();
+  const path = page.getByRole("textbox", { name: "ファイル・フォルダのパス" });
+  // Wait for the initial directory response before replacing its path.
+  await expect(page.locator(".listing")).toHaveAttribute("aria-label", /.+/);
+  await path.fill(ddb);
+  await path.press("Enter");
   await expect(page.getByTestId("match-count")).toHaveText(`${total()} 件`);
 }
 
@@ -47,7 +51,7 @@ export async function startScreen(page: Page) {
     }
   });
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "続きから" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "プロジェクトを開く" })).toBeVisible();
 }
 
 /**

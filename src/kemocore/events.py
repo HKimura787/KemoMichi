@@ -19,7 +19,7 @@ from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
 
-from . import media
+from . import event_history, media
 from .sidecar import Sidecar
 from .timelapse import constants as C
 from .timelapse.project import ProjectError, TimelapseProject
@@ -34,7 +34,8 @@ def column_settings(sidecar: Sidecar) -> dict:
     saved = sidecar.get(SETTINGS_KEY) or {}
     settings = {k: saved.get(k) or None for k in COLUMN_KEYS}
     settings["writeSpecies"] = bool(saved.get("writeSpecies", True))
-    settings["continuityGap"] = float(saved.get("continuityGap") or DEFAULT_CONTINUITY_GAP)
+    gap = saved.get("continuityGap")
+    settings["continuityGap"] = float(DEFAULT_CONTINUITY_GAP if gap in (None, "") else gap)
     return settings
 
 
@@ -230,63 +231,89 @@ def sync_file(project: TimelapseProject, sidecar: Sidecar, file_id: int) -> dict
 
 # ---- creating and changing events -----------------------------------------------------------
 
+def _change_event(project, sidecar, kind, *, file_id=None, event_id=None, changes=None):
+    with project.lock:
+        with event_history.transaction(project, sidecar) as (data, rest):
+            old = rest.event(event_id) if event_id is not None else None
+            if old is None and event_id is not None:
+                if kind == "delete":
+                    return None
+                raise ProjectError("error.notFound", path=str(event_id))
+            source = old["start_file_id"] if old else original_row(data, file_id)
+            before = event_history.snapshot(data.conn, source)
+            if kind == "delete":
+                saved = rest.delete_event(event_id)
+            else:
+                updated = {**(old or {}), **changes, "start_file_id": source}
+                for key in ("start_frame", "end_frame"):
+                    frame = changes.get(key)
+                    if frame is not None and type(frame) is not int:
+                        raise ProjectError("error.integer")
+                    if frame is not None and frame < 0:
+                        raise ProjectError("error.positive")
+                if kind == "end":
+                    updated["end_file_id"] = original_row(data, file_id)
+                if updated.get("end_file_id") == source and not updated.get("end_inside") and not updated.get("start_inside"):
+                    first, last = updated.get("start_frame"), updated.get("end_frame")
+                    if first is not None and last is not None and last < first:
+                        raise ProjectError("event.endBeforeStart")
+                if old == updated:
+                    return old
+                saved = rest.save_event(updated)
+            sync_file(data, rest, source)
+            diff = event_history.difference(before, event_history.snapshot(data.conn, source))
+            settings = event_history.projection_settings(rest)
+        if diff:
+            affected = {source}
+            for event in (old, saved):
+                if event and event.get("end_file_id"):
+                    affected.add(event["end_file_id"])
+            project.remember(event_history.EventEdit(sidecar, kind, saved["id"], sorted(affected), source, settings, diff))
+        return saved
+
+
 def start_event(project: TimelapseProject, sidecar: Sidecar, file_id: int, frame: int | None,
                 inside: bool, species: str = "", individual: str = "") -> dict:
-    original = original_row(project, file_id)
-    event = sidecar.save_event({
-        "species": species, "individual": individual, "start_file_id": original,
-        "start_frame": None if inside else frame, "start_inside": inside,
+    return _change_event(project, sidecar, "start", file_id=file_id, changes={
+        "species": species, "individual": individual, "start_frame": None if inside else frame, "start_inside": inside,
     })
-    sync_file(project, sidecar, original)
-    return event
 
 
 def end_event(project: TimelapseProject, sidecar: Sidecar, event_id: int, file_id: int, frame: int | None,
               inside: bool) -> dict:
-    event = sidecar.event(event_id)
-    if event is None:
-        raise ProjectError("error.notFound", path=str(event_id))
-    end_file = original_row(project, file_id)
-    if end_file == event["start_file_id"] and not inside and not event["start_inside"]:
-        if frame is not None and event["start_frame"] is not None and frame < event["start_frame"]:
-            raise ProjectError("event.endBeforeStart")
-    event.update({"end_file_id": end_file, "end_frame": None if inside else frame, "end_inside": inside})
-    saved = sidecar.save_event(event)
-    sync_file(project, sidecar, saved["start_file_id"])
-    return saved
+    return _change_event(project, sidecar, "end", file_id=file_id, event_id=event_id,
+                         changes={"end_frame": None if inside else frame, "end_inside": inside})
 
 
 def update_event(project: TimelapseProject, sidecar: Sidecar, event_id: int, changes: dict) -> dict:
-    event = sidecar.event(event_id)
-    if event is None:
-        raise ProjectError("error.notFound", path=str(event_id))
-    old_start = event["start_file_id"]
-    for key in ("species", "individual", "note", "start_frame", "start_inside", "end_frame", "end_inside"):
-        if key in changes:
-            event[key] = changes[key]
-    if "reopen" in changes and changes["reopen"]:
-        event.update({"end_file_id": None, "end_frame": None, "end_inside": False})
-    saved = sidecar.save_event(event)
-    sync_file(project, sidecar, saved["start_file_id"])
-    if old_start != saved["start_file_id"]:
-        sync_file(project, sidecar, old_start)
-    return saved
+    allowed = ("species", "individual", "note", "start_frame", "start_inside", "end_frame", "end_inside")
+    values = {key: changes[key] for key in allowed if key in changes}
+    if changes.get("reopen"):
+        values.update({"end_file_id": None, "end_frame": None, "end_inside": False})
+    return _change_event(project, sidecar, "reopen" if changes.get("reopen") else "update",
+                         event_id=event_id, changes=values)
 
 
 def delete_event(project: TimelapseProject, sidecar: Sidecar, event_id: int) -> dict | None:
-    removed = sidecar.delete_event(event_id)
-    if removed:
-        sync_file(project, sidecar, removed["start_file_id"])
-    return removed
+    return _change_event(project, sidecar, "delete", event_id=event_id)
 
 
-def resync_all(project: TimelapseProject, sidecar: Sidecar) -> int:
+def resync_all(project: TimelapseProject, sidecar: Sidecar, *, setting: tuple | None = None) -> int:
     """Rewrite every file that has events (after the column settings change)."""
     starts = {e["start_file_id"] for e in sidecar.events()}
     starts |= set(sidecar.all_duplicates().values())
-    for file_id in starts:
-        if project.file(file_id) is not None:
-            sync_file(project, sidecar, file_id)
+    if starts:
+        with event_history.transaction(project, sidecar) as (data, rest):
+            if setting is not None:
+                previous = event_history.projection_settings(rest)
+                rest.set(*setting)
+                if previous == event_history.projection_settings(rest):
+                    return 0
+            for file_id in starts:
+                if data.file(file_id) is not None:
+                    sync_file(data, rest, file_id)
+    elif setting is not None:
+        sidecar.set(*setting)
     return len(starts)
 
 

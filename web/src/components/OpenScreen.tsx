@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { ActionIcon } from "./ActionIcon";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import type { Info, Project, TemplateDraft } from "../types";
+import type { Info, Project, RecentProject, TemplateDraft } from "../types";
 import { Dialog, FileBrowser, lastFolder, useToast } from "../ui";
+import { readRecent, rememberProject, saveRecent } from "../recent";
 import { TemplateWizard } from "./TemplateWizard";
 
 export async function waitForJob(id: string, onProgress: (done: number, total: number) => void) {
@@ -15,63 +17,27 @@ export async function waitForJob(id: string, onProgress: (done: number, total: n
   }
 }
 
-/** A project opened before (design: 続きから). Kept only in this browser. */
-export interface RecentProject { path: string; name: string; total: number; at: number }
-
-const RECENT_KEY = "kemomichi.recent";
-const RECENT_MAX = 6;
-
-export function readRecent(): RecentProject[] {
-  try {
-    const raw = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]");
-    if (!Array.isArray(raw)) return [];
-    return raw.filter((r): r is RecentProject =>
-      !!r && typeof r.path === "string" && r.path !== "" && typeof r.name === "string"
-      && typeof r.total === "number" && typeof r.at === "number").slice(0, RECENT_MAX);
-  } catch {
-    return [];
-  }
-}
-
-/** Puts the project at the top of the list; the same path appears only once. */
-export function rememberRecent(list: RecentProject[], p: { path: string; name: string; total: number }, at: number): RecentProject[] {
-  return [{ path: p.path, name: p.name, total: p.total, at }, ...list.filter((r) => r.path !== p.path)].slice(0, RECENT_MAX);
-}
-
-function saveRecent(list: RecentProject[]) {
-  try { localStorage.setItem(RECENT_KEY, JSON.stringify(list)); } catch { /* storage unavailable: the list is a convenience */ }
-}
-
-const STEPS = ["open.step.folder", "open.step.fields", "open.step.confirm"] as const;
-
-function Steps({ current, label }: { current: number | null; label: string }) {
-  const { t } = useI18n();
-  return (
-    <ol className="steps" aria-label={label}>
-      {STEPS.map((key, i) => (
-        <li key={key} aria-current={current === i ? "step" : undefined} className={current !== null && i < current ? "done" : undefined}>
-          <i>{i + 1}</i>{t(key)}
-        </li>
-      ))}
-    </ol>
-  );
-}
-
 export function OpenScreen({ info, onOpened, onCancel }: {
   info: Info; onOpened: (p: Project) => void; onCancel?: () => void;
 }) {
   const { t, lang, setLang } = useI18n();
   const toast = useToast();
-  const [recent, setRecent] = useState<RecentProject[]>(readRecent);
-  const [ddbPath, setDdbPath] = useState("");
+  const [recent, setRecent] = useState<RecentProject[]>(() => info.desktopHistory ? [] : readRecent());
+  useEffect(() => {
+    if (!info.desktopHistory) return;
+    let active = true;
+    api.recent().then((items) => { if (active) setRecent(items); }).catch(toast.error);
+    return () => { active = false; };
+  }, [info.desktopHistory, toast.error]);
   const [readOnly, setReadOnly] = useState(false);
   const [opening, setOpening] = useState(false);
   const operation = useRef(false);
   const [folder, setFolder] = useState<string>("");
   const [template, setTemplate] = useState<string | null>(null);
   const [creating, setCreating] = useState<string | null>(null);
-  const [mode, setMode] = useState<"none" | "browse" | "folder" | "template" | "demo">("none");
+  const [mode, setMode] = useState<"none" | "browse" | "folder" | "template">("none");
   const busy = opening || creating !== null;
+  const closeDialog = useCallback(() => { if (!operation.current) setMode("none"); }, []);
 
   useEffect(() => {
     if (!onCancel || busy || mode !== "none") return;
@@ -82,10 +48,8 @@ export function OpenScreen({ info, onOpened, onCancel }: {
     return () => window.removeEventListener("keydown", onKey);
   }, [onCancel, busy, mode]);
 
-  const opened = (p: Project) => {
-    const next = rememberRecent(readRecent(), p, Date.now());
-    saveRecent(next);
-    setRecent(next);
+  const opened = (p: Project, demo = false) => {
+    if (!info.desktopHistory && !demo) rememberProject(p);
     onOpened(p);
   };
 
@@ -94,7 +58,9 @@ export function OpenScreen({ info, onOpened, onCancel }: {
     operation.current = true;
     setOpening(true);
     try {
-      opened(await api.open(path, ro));
+      const p = await api.open(path, ro);
+      setMode("none");
+      opened(p);
     } catch (e) {
       toast.error(e);
     } finally {
@@ -103,93 +69,77 @@ export function OpenScreen({ info, onOpened, onCancel }: {
     }
   };
 
-  const create = async (tpl: string | null, demo: boolean, draft?: TemplateDraft) => {
+  const create = async (tpl: string | null, demo: boolean, draft?: TemplateDraft, blankName?: string) => {
     if (operation.current) return;
     operation.current = true;
     try {
       setCreating(t("open.creating", { done: 0, total: "…" }));
-      const job = await api.create(folder, tpl, demo, draft);
+      const job = demo ? await api.sample() : blankName !== undefined ? await api.createBlank(folder, blankName) : await api.create(folder, tpl, false, draft);
       await waitForJob(job.id, (done, total) => setCreating(t("open.creating", { done, total: total || "…" })));
-      opened(await api.project());
+      setMode("none");
+      opened(await api.project(), demo);
     } catch (e: any) {
-      if (draft) throw e;
+      if (draft || blankName !== undefined) throw e;
       toast.push("error", e?.error ? t(e.error, e.params) : t("error.unexpected"));
     } finally {
       operation.current = false;
       setCreating(null);
-      if (!draft) setMode("none");
+      if (!draft && blankName === undefined) setMode("none");
     }
   };
 
-  const forget = (path: string) => {
-    const next = recent.filter((r) => r.path !== path);
-    saveRecent(next);
-    setRecent(next);
+  const forget = async (path: string) => {
+    if (info.desktopHistory) {
+      try { setRecent(await api.forgetRecent(path)); } catch (e) { toast.error(e); }
+    } else {
+      const next = readRecent().filter((r) => r.path !== path);
+      saveRecent(next);
+      setRecent(next);
+    }
   };
 
   const start = lastFolder(info.startFolders[0]?.path ?? "/");
-  const dateFormat = new Intl.DateTimeFormat(lang === "ja" ? "ja-JP" : "en-GB", { dateStyle: "medium", timeStyle: "short" });
-  const folderPicker = (kinds: string[], onPick: (item: { path: string; kind: string }) => void) => (
-    <FileBrowser start={folder || start} kinds={kinds} places={info.startFolders} selected={null}
-                 onFolder={(next) => { setFolder(next); setTemplate(null); }} onSelect={onPick} />
-  );
-
+  const dateFormat = new Intl.DateTimeFormat(lang === "ja" ? "ja-JP" : "en-GB", { dateStyle: "short" });
   return (
     <main className="open" aria-busy={busy}>
       {onCancel && (
         <button className="btn" style={{ alignSelf: "flex-start" }} disabled={busy} onClick={onCancel}>
-          <span aria-hidden="true">←</span>{t("open.backToMain")}
+          <ActionIcon name="previous" size={16} />{t("open.backToMain")}
         </button>
       )}
       <div className="start">
-        <section aria-labelledby="recent-h">
+        <h1>KemoMichi</h1>
+        {recent.length > 0 && <section aria-labelledby="recent-h">
           <h2 id="recent-h">{t("open.recent")}</h2>
-          {recent.length === 0 ? (
-            <p className="note" data-testid="recent-empty">{t("open.recentEmpty")}</p>
-          ) : (
-            <ul className="rec" data-testid="recent">
-              {recent.map((r) => (
-                <li key={r.path}>
-                  <button type="button" disabled={busy} onClick={() => open(r.path)} title={r.path}>
-                    <span className="nm">{r.name}</span>
-                    <span className="pr">{t("filter.count", { count: r.total })}</span>
-                    <span className="pth">{r.path}</span>
-                    <span className="dt">{dateFormat.format(new Date(r.at))}</span>
-                  </button>
-                  <button type="button" className="forget" disabled={busy} onClick={() => forget(r.path)}
-                          aria-label={t("open.forget", { name: r.name })} title={t("open.forget", { name: r.name })}>×</button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-
-        <div className="acts">
-          <form className="act" onSubmit={(e) => { e.preventDefault(); void open(ddbPath.trim(), readOnly); }}>
-            <h2>{t("open.openTitle")}</h2>
-            <div className="pathrow">
-              <input type="text" value={ddbPath} onChange={(e) => setDdbPath(e.target.value)} disabled={busy}
-                     aria-label={t("open.ddbPath")} placeholder={t("open.ddbPlaceholder")} />
-              <button type="button" className="btn small" disabled={busy} onClick={() => setMode("browse")}>{t("open.browseDots")}</button>
-            </div>
-            <div className="row">
-              <button type="submit" className="btn main small" disabled={busy || !ddbPath.trim()}>{t("open.openDdb")}</button>
-              <label className="check"><input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> {t("open.readOnly")}</label>
-            </div>
-          </form>
-          <div className="act">
-            <h2>{t("open.newTitle")}</h2>
-            <Steps current={null} label={t("open.steps")} />
-            <div>
-              <button type="button" className="btn small" disabled={busy}
-                      onClick={() => { setTemplate(null); setMode("folder"); }}>{t("open.chooseFolder")}</button>
-            </div>
-          </div>
+          <ul className="rec" data-testid="recent">
+            {recent.map((r) => {
+              const f = r.position?.filter;
+              const criteria = [f?.folder, f?.text, ...(f?.anyTrue ?? []),
+                f?.allFalse?.length ? t("filter.unentered") : "", f?.deleted ? t("filter.deleted") : "",
+                f?.detection ? t("filter.detection") : ""].filter(Boolean).join(" · ");
+              return <li key={r.path}>
+                <button type="button" disabled={busy} onClick={() => open(r.path, r.readOnly)} title={r.path}>
+                  <span className="nm">{r.name.replace(/\.ddb$/i, "")}</span>
+                  <span className="pr">{r.position?.ordinal && r.position.visible
+                    ? `${r.position.ordinal} / ${r.position.visible}` : t("filter.count", { count: r.total })}</span>
+                  <span className="pth">{r.path}</span><span className="dt">{dateFormat.format(new Date(r.at))}</span>
+                  {(r.readOnly || criteria) && <small>{[r.readOnly ? t("open.readOnly") : "", criteria].filter(Boolean).join(" · ")}</small>}
+                </button>
+                <button type="button" className="forget" disabled={busy} onClick={() => forget(r.path)}
+                        aria-label={t("open.forget", { name: r.name.replace(/\.ddb$/i, "") })}>×</button>
+              </li>;
+            })}
+          </ul>
+        </section>}
+        <div className="launch-actions">
+          <button className={`btn ${recent.length ? "" : "main"}`} disabled={busy}
+                  onClick={() => setMode("browse")}>{t("open.openTitle")}</button>
+          <button className="btn" disabled={busy} onClick={() => { setTemplate(null); setMode("folder"); }}>
+            {t("open.newTitle")}
+          </button>
         </div>
-
         <div className="sfoot">
-          <span>{t("open.firstTime")}</span>
-          <button type="button" className="btn text small" disabled={busy} onClick={() => setMode("demo")}>{t("open.demo")}</button>
+          <button type="button" className="btn text small" disabled={busy} onClick={() => create(null, true)}>{t("open.demo")}</button>
           <span className="spacer" />
           <button type="button" className="btn text small" onClick={() => setLang(lang === "ja" ? "en" : "ja")}
                   aria-label={t("settings.language")}>{lang === "ja" ? "日本語 / EN" : "EN / 日本語"}</button>
@@ -197,50 +147,26 @@ export function OpenScreen({ info, onOpened, onCancel }: {
       </div>
       {opening && <p role="status">{t("open.opening")}</p>}
       {creating && <p role="status">{creating}</p>}
-
-      {mode === "browse" && (
-        <Dialog title={t("open.openTitle")} wide onClose={() => setMode("none")}
-                actions={<>
-                  <button className="btn" onClick={() => setMode("none")}>{t("open.cancel")}</button>
-                  <button className="btn main" disabled={!ddbPath.trim()} onClick={() => setMode("none")}>{t("dialog.ok")}</button>
-                </>}>
-          {folderPicker(["ddb"], (item) => {
-            setDdbPath(item.path);
-            if (item.kind === "ddb!") { setMode("none"); void open(item.path, readOnly); }
-          })}
-          <p className="path">{ddbPath}</p>
-        </Dialog>
-      )}
-      {mode === "folder" && (
-        <Dialog title={t("open.newTitle")} wide onClose={() => setMode("none")}
-                actions={<>
-                  <button className="btn" onClick={() => setMode("none")}>{t("open.cancel")}</button>
-                  <button className="btn main" disabled={!folder} onClick={() => setMode("template")}>{t("open.next")}</button>
-                </>}>
-          <Steps current={0} label={t("open.steps")} />
-          {folderPicker(["tdb"], (item) => setTemplate(item.kind.replace("!", "") === "tdb" ? item.path : null))}
-          <dl className="kv">
-            <dt>{t("open.destination")}</dt><dd>{folder || "—"}</dd>
-            {template && <><dt>{t("open.template")}</dt><dd>{template}</dd></>}
-          </dl>
-        </Dialog>
-      )}
-      {mode === "template" && (
-        <TemplateWizard info={info} folder={folder} initialTemplate={template}
-                        progress={creating} onCancel={() => setMode("none")}
-                        onCreate={(tpl, draft) => create(tpl, false, draft)} />
-      )}
-      {mode === "demo" && (
-        <Dialog title={t("open.demo")} wide onClose={() => setMode("none")}
-                actions={<>
-                  <button className="btn" onClick={() => setMode("none")}>{t("open.cancel")}</button>
-                  <button className="btn main" disabled={!folder} onClick={() => create(null, true)}>{t("dialog.ok")}</button>
-                </>}>
-          <p>{t("open.demoLead")}</p>
-          {folderPicker([], () => undefined)}
-          <p className="path">{folder}</p>
-        </Dialog>
-      )}
+      {mode === "browse" && <Dialog title={t("open.openTitle")} wide onClose={closeDialog}>
+        <fieldset className="open-controls" disabled={busy}>
+          <FileBrowser start={start} kinds={["ddb"]} places={info.startFolders} selected={null}
+                       onSelect={(item) => open(item.path, readOnly)}
+                       projectPicker={{ readOnly, createHere: (path, candidate) => {
+                         setFolder(path); setTemplate(candidate); setMode("template");
+                       } }} />
+          <label className="check"><input type="checkbox" checked={readOnly} onChange={(e) => setReadOnly(e.target.checked)} /> {t("open.readOnly")}</label>
+        </fieldset>
+        <button className="btn" disabled={busy} onClick={closeDialog}>{t("open.cancel")}</button>
+      </Dialog>}
+      {mode === "folder" && <Dialog title={t("open.chooseFolder")} wide onClose={closeDialog}
+        actions={<><button className="btn" onClick={closeDialog}>{t("open.cancel")}</button>
+          <button className="btn main" disabled={!folder} onClick={() => setMode("template")}>{t("open.next")}</button></>}>
+        <FileBrowser start={folder || start} kinds={["tdb"]} places={info.startFolders} selected={template}
+          onFolder={(next, files) => { setFolder(next); setTemplate(files.length === 1 ? files[0].path : null); }}
+          onSelect={(item) => setTemplate(item.path)} />
+      </Dialog>}
+      {mode === "template" && <TemplateWizard info={info} folder={folder} initialTemplate={template}
+        progress={creating} onBlank={name => create(null, false, undefined, name)} onCancel={closeDialog} onCreate={(tpl, draft) => create(tpl, false, draft)} />}
     </main>
   );
 }

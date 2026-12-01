@@ -7,13 +7,15 @@ import shutil
 import sqlite3
 import threading
 import time
+from uuid import uuid4
+from typing import Protocol
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import constants as C
 from . import schema as S
-from .template import Control, ValueError_, control_from_row, default_for_new_control, normalize_value
+from .template import Choices, Control, ValueError_, control_from_row, default_for_new_control, normalize_value
 from .versions import compare_versions
 
 
@@ -34,10 +36,24 @@ class Change:
     new: str
 
 
+class HistoryEntry(Protocol):
+    def action(self) -> dict: ...
+    def apply(self, project: TimelapseProject, forward: bool) -> None: ...
+
+
 @dataclass
 class Batch:
     changes: list[Change] = field(default_factory=list)
     description: str = ""
+    id: str = field(default_factory=lambda: uuid4().hex)
+
+    def action(self) -> dict:
+        ids = sorted({c.file_id for c in self.changes})
+        return {"id": self.id, "kind": "edit", "count": len(ids), "fileIds": ids,
+                "fields": list(dict.fromkeys(c.data_label for c in self.changes))}
+
+    def apply(self, project: TimelapseProject, forward: bool) -> None:
+        project._apply(self.changes, forward)
 
 
 BACKUP_INTERVAL = timedelta(minutes=30)
@@ -90,8 +106,8 @@ class TimelapseProject:
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.read_only = read_only
         self.read_only_reason = "readOnly.requested" if read_only else ""
-        self.undo_stack: list[Batch] = []
-        self.redo_stack: list[Batch] = []
+        self.undo_stack: list[HistoryEntry] = []
+        self.redo_stack: list[HistoryEntry] = []
         self._backed_up_this_session = False
         self._validate()
         self.reload_template()
@@ -399,9 +415,8 @@ class TimelapseProject:
                         if old != normalized[label]:
                             batch.changes.append(Change(row["Id"], label, old, normalized[label]))
             self._apply(batch.changes, forward=True)
-        if batch.changes and record_undo:
-            self.undo_stack.append(batch)
-            self.redo_stack.clear()
+            if batch.changes and record_undo:
+                self.remember(batch)
         return batch
 
     def same_file_ids(self, file_id: int) -> list[int]:
@@ -448,25 +463,34 @@ class TimelapseProject:
                     f"UPDATE {C.DATA_TABLE} SET {S.q(ch.data_label)} = ? WHERE Id = ?",
                     (ch.new if forward else ch.old, ch.file_id))
 
-    def undo(self) -> Batch | None:
-        self._ensure_writable()
-        if not self.undo_stack:
-            return None
-        batch = self.undo_stack.pop()
+    def remember(self, entry: HistoryEntry) -> None:
         with self.lock:
-            self._apply(batch.changes, forward=False)
-        self.redo_stack.append(batch)
-        return batch
+            self.undo_stack.append(entry)
+            self.redo_stack.clear()
 
-    def redo(self) -> Batch | None:
-        self._ensure_writable()
-        if not self.redo_stack:
-            return None
-        batch = self.redo_stack.pop()
+    def history_state(self) -> dict:
         with self.lock:
-            self._apply(batch.changes, forward=True)
-        self.undo_stack.append(batch)
-        return batch
+            return {"canUndo": bool(self.undo_stack), "canRedo": bool(self.redo_stack),
+                    "undoAction": self.undo_stack[-1].action() if self.undo_stack else None,
+                    "redoAction": self.redo_stack[-1].action() if self.redo_stack else None}
+
+    def _step(self, source, destination, forward: bool, expected_id: str | None) -> HistoryEntry | None:
+        self._ensure_writable()
+        with self.lock:
+            if expected_id and (not source or source[-1].action()["id"] != expected_id):
+                raise ProjectError("error.historyChanged")
+            if not source:
+                return None
+            entry = source[-1]
+            entry.apply(self, forward)
+            destination.append(source.pop())
+            return entry
+
+    def undo(self, expected_id: str | None = None) -> HistoryEntry | None:
+        return self._step(self.undo_stack, self.redo_stack, False, expected_id)
+
+    def redo(self, expected_id: str | None = None) -> HistoryEntry | None:
+        return self._step(self.redo_stack, self.undo_stack, True, expected_id)
 
     def set_markers(self, file_id: int, data_label: str, points: list[list[float]]) -> None:
         """Store counter marker points (normalized 0-1) the way Timelapse does (spec §2.4)."""
@@ -562,74 +586,66 @@ class TimelapseProject:
             idx = 1
         return {"index": idx, "total": total}
 
-    def add_controls(self, new_controls: list[dict], template_path: Path | None = None) -> list[Control]:
-        """Append user controls to the .ddb (and its .tdb) as a Timelapse template sync would (spec §6).
-
-        Each item: {"type": ..., "label": ..., "dataLabel": ...}; "default" replaces the type's default.
-        """
+    def add_controls(self, new_controls: list[dict], template_path: Path | None = None, *,
+                     sidecar_path: Path | None = None, settings: dict | None = None) -> list[Control]:
+        """Append controls and optional sidecar settings in one SQLite transaction."""
         self._ensure_writable()
         year = datetime.now().year
         with self.lock:
             self._backup_if_needed()
-            targets = [(self.conn, True)]
-            tconn = None
-            if template_path is not None:
-                backup_file(template_path)
-                tconn = sqlite3.connect(template_path, timeout=2)
-                targets.insert(0, (tconn, False))
-            added: list[Control] = []
+            schemas = ["main"]
+            added = []
+            conn = sqlite3.connect(S.sqlite_uri(self.path, "rw"), uri=True, timeout=2)
             try:
-                # Both files change or neither: every write waits in an open transaction, and the
-                # template is locked first, so a template in use stops this before anything is written.
                 try:
-                    for conn, _is_data in targets:
-                        if conn.in_transaction:
-                            conn.commit()
-                        conn.execute("BEGIN IMMEDIATE")
+                    if template_path is not None:
+                        backup_file(template_path)
+                        conn.execute("ATTACH DATABASE ? AS template", (S.sqlite_uri(template_path, "rw"),))
+                        schemas.append("template")
+                    if settings:
+                        if sidecar_path is None:
+                            raise ValueError("sidecar_path required for settings")
+                        conn.execute("ATTACH DATABASE ? AS sidecar", (S.sqlite_uri(sidecar_path, "rw"),))
+                    conn.execute("BEGIN IMMEDIATE")
                 except sqlite3.OperationalError as exc:
                     raise ProjectError("error.templateBusy") from exc
-                for conn, is_data in targets:
-                    count = conn.execute(f"SELECT COUNT(*) FROM {C.TEMPLATE_TABLE}").fetchone()[0]
-                    taken = {r[0] for r in conn.execute(f"SELECT DataLabel FROM {C.TEMPLATE_TABLE}")}
+                for schema in schemas:
+                    table = f"{S.q(schema)}.{C.TEMPLATE_TABLE}"
+                    count = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                    taken = {r[0].casefold() for r in conn.execute(f"SELECT DataLabel FROM {table}")}
                     for item in new_controls:
                         ctype = item["type"]
                         if ctype not in C.USER_TYPES:
                             raise ProjectError("error.unknownType", types=ctype)
                         label = item["dataLabel"]
-                        if label in taken:
+                        if label.casefold() in taken:
                             raise ProjectError("error.duplicateField", field=label)
                         count += 1
-                        prefix, _default, width, copyable = C.NEW_CONTROL_DEFAULTS[ctype]
+                        _, _, width, copyable = C.NEW_CONTROL_DEFAULTS[ctype]
                         control = Control(
                             id=0, control_order=count, spreadsheet_order=count, type=ctype,
-                            default_value=(item["default"] if "default" in item
-                                           else default_for_new_control(ctype, year)),
-                            label=item.get("label") or label,
-                            data_label=label, tooltip=item.get("tooltip", ""), visible=True, list_raw="",
+                            default_value=item.get("default", default_for_new_control(ctype, year)),
+                            label=item.get("label") or label, data_label=label, tooltip=item.get("tooltip", ""),
+                            visible=True, list_raw=Choices(True, item.get("choices", [])).serialize(),
                             export_to_csv=True, width=width, copyable=copyable,
                         )
-                        conn.execute(S.INSERT_TEMPLATE_ROW, S.template_row_values(control))
-                        taken.add(label)
-                        if is_data:
+                        conn.execute(S.insert_template_row(schema), S.template_row_values(control))
+                        taken.add(label.casefold())
+                        if schema == "main":
                             conn.execute(f"ALTER TABLE {C.DATA_TABLE} ADD COLUMN {S.data_column_sql(control)}")
                             if ctype == C.COUNTER and _table_exists(conn, C.MARKERS_TABLE):
                                 conn.execute(f"ALTER TABLE {C.MARKERS_TABLE} ADD COLUMN "
                                              f"{S.q(label)} TEXT DEFAULT '[]'")
                             if ctype in C.NUMBER_TYPES:
-                                # The column default is '' for numbers; rows get the control default.
                                 conn.execute(f"UPDATE {C.DATA_TABLE} SET {S.q(label)} = ?",
                                              (control.default_value,))
                             added.append(control)
-                for conn, _is_data in targets:
-                    conn.commit()
-            except BaseException:
-                for conn, _is_data in targets:
-                    if conn.in_transaction:
-                        conn.rollback()
-                raise
+                for key, value in (settings or {}).items():
+                    conn.execute("INSERT OR REPLACE INTO sidecar.settings (key,value) VALUES (?,?)",
+                                 (key, json.dumps(value, ensure_ascii=False)))
+                conn.commit()
             finally:
-                if tconn is not None:
-                    tconn.close()
+                conn.close()  # an exception before commit rolls back all attached databases
                 self.reload_template()
         return added
 

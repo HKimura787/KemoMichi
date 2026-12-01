@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api, ApiError } from "../api";
 import { useI18n } from "../i18n";
 import type { TFunc } from "../i18n";
@@ -8,7 +8,7 @@ import { Dialog, FileBrowser } from "../ui";
 const USER_TYPES: ControlType[] = ["Note", "MultiLine", "FixedChoice", "MultiChoice", "Flag", "Counter",
   "IntegerAny", "IntegerPositive", "DecimalAny", "DecimalPositive", "AlphaNumeric", "DateTime_", "Date_", "Time_"];
 type EditingControl = Control & { choicesText: string };
-type Step = "choose" | "edit" | "confirm";
+type Step = "choose" | "ready" | "edit" | "confirm";
 
 function editable(control: Control): EditingControl {
   return { ...control, choicesText: control.choices.join("\n") };
@@ -30,9 +30,9 @@ function initialValue(type: ControlType) {
   return "";
 }
 
-export function TemplateWizard({ info, folder, initialTemplate, progress, onCancel, onCreate }: {
+export function TemplateWizard({ info, folder, initialTemplate, progress, onCancel, onBlank, onCreate }: {
   info: Info; folder: string; initialTemplate: string | null; progress: string | null;
-  onCancel: () => void; onCreate: (template: string, draft: TemplateDraft) => Promise<void>;
+  onBlank: (name: string) => Promise<void>; onCancel: () => void; onCreate: (template: string, draft: TemplateDraft) => Promise<void>;
 }) {
   const { t } = useI18n();
   const [step, setStep] = useState<Step>("choose");
@@ -40,7 +40,8 @@ export function TemplateWizard({ info, folder, initialTemplate, progress, onCanc
   const [document, setDocument] = useState<TemplatePreview | null>(null);
   const [controls, setControls] = useState<EditingControl[]>([]);
   const [activeId, setActiveId] = useState<number | null>(null);
-  const [name, setName] = useState("");
+  const [name, setName] = useState(folder.split(/[\\/]/).filter(Boolean).pop() || "Project");
+  const [browseTemplates, setBrowseTemplates] = useState(false);
   const [confirmation, setConfirmation] = useState<TemplateConfirmation | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -58,33 +59,46 @@ export function TemplateWizard({ info, folder, initialTemplate, progress, onCanc
     if (invalid) setActiveId(invalid.id);
   };
 
-  const load = async () => {
-    if (!template || busy) return;
+  useEffect(() => {
+    if (!template) return;
+    let active = true;
     setError("");
     setBusy(true);
-    try {
-      const preview = await api.template(template, folder);
-      if (document?.path === preview.path && document.revision === preview.revision) {
-        setStep("edit");
-        return;
-      }
-      setTemplate(preview.path);
+    api.template(template, folder).then((preview) => {
+      if (!active) return;
       setDocument(preview);
       setControls(preview.controls.map(editable));
       setActiveId((preview.controls.find((control) => !control.standard) ?? preview.controls[0])?.id ?? null);
       setName(preview.suggestedName);
-      setStep("edit");
-    } catch (e) { reportError(e); }
+      setStep("ready");
+    }).catch((e) => {
+      if (active) { setTemplate(null); setStep("choose"); reportError(e); }
+    }).finally(() => { if (active) setBusy(false); });
+    return () => { active = false; };
+    // The preview request depends only on the chosen source and destination.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [template, folder]);
+
+  const startBlank = async () => {
+    if (busy || !name.trim()) return;
+    setBusy(true);
+    setError("");
+    try { await onBlank(name.trim()); }
+    catch (e) { reportError(e); }
     finally { setBusy(false); }
   };
 
-  const validate = async () => {
+  const validate = async (createNow = false) => {
     if (!document || busy) return;
     setError("");
     setBusy(true);
     try {
       const confirmed = await api.validateTemplate(folder, document.path,
         { name, revision: document.revision, controls: controls.map(clean) });
+      if (createNow) {
+        await onCreate(document.path, confirmed);
+        return;
+      }
       setConfirmation(confirmed);
       setName(confirmed.name);
       setControls(confirmed.controls.map(editable));
@@ -143,30 +157,49 @@ export function TemplateWizard({ info, folder, initialTemplate, progress, onCanc
   };
 
   return (
-    <Dialog title={t("template.title")} onClose={close} wide actions={<>
+    <Dialog title={t(step === "edit" ? "template.edit" : step === "confirm" ? "template.review" : "open.newTitle")} onClose={close} wide actions={<>
       <button className="btn" disabled={busy} onClick={close}>{t("open.cancel")}</button>
       <span className="template-action-spacer" />
-      {step !== "choose" && <button className="btn" disabled={busy} onClick={() => {
-        setStep(step === "confirm" ? "edit" : "choose"); setError("");
-      }}>{t(step === "confirm" ? "template.backToEdit" : "template.backToChoose")}</button>}
-      {step === "choose" && <button className="btn main" disabled={busy || !template} onClick={load}>{t("template.edit")}</button>}
-      {step === "edit" && <button className="btn main" disabled={busy || !name.trim()} onClick={validate}>{t("template.review")}</button>}
-      {step === "confirm" && <button className="btn main" disabled={busy} onClick={create}>{t("template.create")}</button>}
+      {step === "ready" && <>
+        <button className="btn" disabled={busy} onClick={() => setStep("edit")}>{t("template.edit")}</button>
+        <button className="btn main" disabled={busy || !name.trim()} onClick={() => validate(true)}>{t("template.create")}</button>
+      </>}
+      {step === "edit" && <>
+        <button className="btn" disabled={busy} onClick={() => { setStep("ready"); setError(""); }}>{t("template.back")}</button>
+        <button className="btn main" disabled={busy || !name.trim()} onClick={() => validate()}>{t("template.review")}</button>
+      </>}
+      {step === "confirm" && <>
+        <button className="btn" disabled={busy} onClick={() => setStep("edit")}>{t("template.backToEdit")}</button>
+        <button className="btn main" disabled={busy} onClick={create}>{t("template.create")}</button>
+      </>}
     </>}>
-      <ol className="template-steps" aria-label={t("template.steps")}>
-        {(["choose", "edit", "confirm"] as const).map((item, index) => <li key={item} aria-current={step === item ? "step" : undefined}>
-          <span>{index + 1}</span>{t(`template.step.${item}`)}
-        </li>)}
-      </ol>
       {error && <p className="template-error" role="alert">{error}</p>}
       {busy && <p role="status">{progress || t("template.checking")}</p>}
       <p className="path template-destination">{t("open.destination")}: {folder}</p>
       {step === "choose" ? <>
-        <p>{t("template.chooseLead")}</p>
-        <fieldset className="open-controls" disabled={busy}>
-          <FileBrowser start={folder} kinds={["tdb"]} places={info.startFolders} selected={template}
-                       onSelect={(item) => { setTemplate(item.path); setError(""); }} />
-        </fieldset>
+        <form className="template-attributes" onSubmit={event => { event.preventDefault(); void startBlank(); }}>
+          <label className="field">{t("template.name")}
+            <input value={name} disabled={busy} onChange={e => setName(e.target.value)} />
+          </label>
+          <button className="btn main" disabled={busy || !name.trim()}>{t("template.blankStart")}</button>
+        </form>
+        <details className="settings-options" open={browseTemplates} onToggle={e => setBrowseTemplates(e.currentTarget.open)}>
+          <summary>{t("open.chooseTemplate")}</summary>
+          {browseTemplates && <fieldset className="open-controls" disabled={busy}>
+            <FileBrowser start={folder} kinds={["tdb"]} places={info.startFolders} selected={template}
+              onSelect={(item) => { setTemplate(item.path); setError(""); }} />
+          </fieldset>}
+        </details>
+      </> : step === "ready" ? <>
+        <label className="field"><span>{t("template.name")}</span>
+          <input type="text" value={name} disabled={busy} onChange={(e) => setName(e.target.value)} />
+        </label>
+        <div className="row">
+          <span className="path">{template}</span>
+          <button className="btn text small" disabled={busy} onClick={() => { setTemplate(null); setBrowseTemplates(true); setStep("choose"); }}>
+            {t("open.chooseTemplate")}
+          </button>
+        </div>
       </> : step === "edit" ? <>
         <p className="note">{t("template.editLead")}</p>
         <fieldset className="open-controls" disabled={busy}>

@@ -3,9 +3,10 @@ import { api, ApiError } from "./api";
 import { useI18n } from "./i18n";
 
 type ToastKind = "error" | "success" | "warning" | "info";
-interface Toast { id: number; kind: ToastKind; text: string }
+interface ToastAction { label: string; run: () => void }
+interface Toast { id: number; kind: ToastKind; text: string; action?: ToastAction }
 
-const ToastContext = createContext<{ push: (kind: ToastKind, text: string) => void; error: (e: unknown) => void }>({
+const ToastContext = createContext<{ push: (kind: ToastKind, text: string, action?: ToastAction) => void; error: (e: unknown) => void }>({
   push: () => {},
   error: () => {},
 });
@@ -15,10 +16,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
   const next = useRef(1);
   const remove = (id: number) => setToasts((list) => list.filter((x) => x.id !== id));
-  const push = useCallback((kind: ToastKind, text: string) => {
+  const push = useCallback((kind: ToastKind, text: string, action?: ToastAction) => {
     const id = next.current++;
-    setToasts((list) => [...list.slice(-3), { id, kind, text }]);
-    if (kind === "success" || kind === "info") setTimeout(() => remove(id), 5000);
+    setToasts((list) => [...list.slice(-3), { id, kind, text, action }]);
+    if (kind === "success" || kind === "info") setTimeout(() => remove(id), action ? 12000 : 5000);
   }, []);
   const error = useCallback(
     (e: unknown) => {
@@ -36,6 +37,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           <div key={toast.id} className={`toast ${toast.kind}`}>
             <span className="icon" aria-hidden>{icons[toast.kind]}</span>
             <span>{toast.text}</span>
+            {toast.action && <button className="btn small" onClick={() => { remove(toast.id); toast.action?.run(); }}>{toast.action.label}</button>}
             <button className="btn text small" onClick={() => remove(toast.id)}>{t("settings.close")}</button>
           </div>
         ))}
@@ -47,7 +49,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 export const useToast = () => useContext(ToastContext);
 
 export function Dialog({ title, onClose, children, actions, wide }: {
-  title: string; onClose: () => void; children: ReactNode; actions?: ReactNode; wide?: boolean;
+  title: string; onClose: (reason?: "escape" | "backdrop") => void; children: ReactNode; actions?: ReactNode; wide?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -56,7 +58,7 @@ export function Dialog({ title, onClose, children, actions, wide }: {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
-        onClose();
+        onClose("escape");
       }
     };
     window.addEventListener("keydown", onKey, true);
@@ -66,7 +68,7 @@ export function Dialog({ title, onClose, children, actions, wide }: {
     };
   }, [onClose]);
   return (
-    <div className="backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose("backdrop")}>
       <div className="dialog" role="dialog" aria-modal="true" aria-label={title} ref={ref}
            style={wide ? { width: "min(960px, calc(100vw - 32px))" } : undefined}>
         <h2>{title}</h2>
@@ -80,14 +82,15 @@ export function Dialog({ title, onClose, children, actions, wide }: {
 export interface BrowseResult { path: string; kind: string }
 
 /** Folder browser served by the backend, so it works the same in the desktop app and in a browser. */
-export function FileBrowser({ start, kinds, selected, onSelect, onPathSelect, onFolder, places }: {
+export function FileBrowser({ start, kinds, selected, onSelect, onPathSelect, onFolder, places, projectPicker }: {
   start: string;
   kinds: string[];
   selected: string | null;
   onSelect: (item: BrowseResult) => void;
   onPathSelect?: (item: BrowseResult) => void;
-  onFolder?: (path: string) => void;
+  onFolder?: (path: string, matching: BrowseResult[]) => void;
   places: { name: string; path: string }[];
+  projectPicker?: { readOnly: boolean; createHere: (folder: string, template: string | null) => void };
 }) {
   const { t } = useI18n();
   const toast = useToast();
@@ -98,12 +101,12 @@ export function FileBrowser({ start, kinds, selected, onSelect, onPathSelect, on
   useEffect(() => {
     let cancelled = false;
     setListing(null);
-    onFolder?.("");
+    onFolder?.("", []);
     api.browse(path).then((l) => {
       if (cancelled) return;
       setListing(l);
       setInputPath(l.path);
-      onFolder?.(l.path);
+      onFolder?.(l.path, l.files.filter((f) => kinds.includes(f.kind)));
       if (l.selected && kinds.includes(l.selected.kind)) {
         onSelect(l.selected);
         onPathSelect?.(l.selected);
@@ -121,11 +124,11 @@ export function FileBrowser({ start, kinds, selected, onSelect, onPathSelect, on
 
   const files = listing?.files.filter((f) => kinds.includes(f.kind)) ?? [];
   return (
-    <div className="browser">
-      <nav className="places" aria-label={t("open.places")}>
+    <div className={`browser${projectPicker && places.length < 2 ? " single-place" : ""}`}>
+      {(!projectPicker || places.length > 1) && <nav className="places" aria-label={t("open.places")}>
         <div className="section-title">{t("open.places")}</div>
         {places.map((p) => <button key={p.path} onClick={() => setPath(p.path)}>{p.name}</button>)}
-      </nav>
+      </nav>}
       <div>
         <form className="browser-path" onSubmit={(event) => {
           event.preventDefault();
@@ -139,21 +142,38 @@ export function FileBrowser({ start, kinds, selected, onSelect, onPathSelect, on
           </label>
           <button className="btn" type="submit">{t("open.browse")}</button>
         </form>
-        <div className="path" style={{ marginBottom: 6 }}>{listing?.path}</div>
-        <div className="listing" role="listbox" aria-label={listing?.path}>
+        {projectPicker && listing && inputPath.trim() === listing.path && (
+          <section className="folder-projects" aria-label={t("open.projectsInFolder")}>
+            {files.length === 1 && <button type="button" className="btn main" title={files[0].name}
+                    onClick={() => onSelect(files[0])}>{t("open.reviewFolder")}</button>}
+            {files.length > 1 && <>
+              <h3>{t("open.chooseProject")}</h3>
+              {files.map((f) => <button type="button" className="btn" key={f.path} title={f.name}
+                onClick={() => onSelect(f)}>{f.name.replace(/\.ddb$/i, "")}<span aria-hidden="true">→</span></button>)}
+            </>}
+            {files.length === 0 && <>
+              <span>{t("open.noProject")}</span>
+              <button type="button" className="btn" disabled={projectPicker.readOnly} onClick={() => {
+                const templates = listing.files.filter((f) => f.kind === "tdb");
+                projectPicker.createHere(listing.path, templates.length === 1 ? templates[0].path : null);
+              }}>{t("open.createHere")}</button>
+            </>}
+          </section>
+        )}
+        <div className="listing" role={projectPicker ? "group" : "listbox"} aria-label={listing?.path}>
           {listing?.parent && (
             <button onClick={() => setPath(listing.parent!)}><span className="kind">↑</span>{t("open.up")}</button>
           )}
           {listing?.dirs.map((d) => (
-            <button key={d.path} onClick={() => setPath(d.path)}><span className="kind">DIR</span>{d.name}</button>
+            <button key={d.path} onClick={() => setPath(d.path)}><span className="kind" aria-hidden="true">{projectPicker ? "📁" : "DIR"}</span>{d.name}</button>
           ))}
-          {files.map((f) => (
+          {!projectPicker && files.map((f) => (
             <button key={f.path} role="option" aria-selected={selected === f.path}
                     onClick={() => onSelect(f)} onDoubleClick={() => onSelect({ ...f, kind: f.kind + "!" })}>
               <span className="kind">.{f.kind}</span>{f.name}
             </button>
           ))}
-          {listing && files.length === 0 && listing.dirs.length === 0 && (
+          {!projectPicker && listing && files.length === 0 && listing.dirs.length === 0 && (
             <div style={{ padding: 10, color: "var(--km-text-sub)" }}>{t("open.empty")}</div>
           )}
         </div>

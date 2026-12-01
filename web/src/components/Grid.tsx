@@ -14,7 +14,7 @@ export function Grid({ mediaSession, ids, rows, need, selection, currentId, onPi
   need: (ids: number[]) => void;
   selection: Set<number>;
   currentId: number | null;
-  onPick: (id: number, index: number, e: React.MouseEvent) => void;
+  onPick: (id: number, index: number, e: React.MouseEvent, toggle?: boolean) => void;
   onOpen: (index: number) => void;
   speciesLabels: (row: Row) => string[];
   duplicates: Record<string, number>;
@@ -66,7 +66,6 @@ export function Grid({ mediaSession, ids, rows, need, selection, currentId, onPi
               const labels = row ? speciesLabels(row) : [];
               const deleted = row?.values.DeleteFlag?.toLowerCase() === "true";
               const isVideo = row ? /\.(mp4|avi|mov|asf)$/i.test(row.values.File ?? "") : false;
-              const order = selected ? [...selection].indexOf(id) + 1 : 0;
               return (
                 <div key={id} role="option" aria-selected={selected}
                      className={`thumb${currentId === id ? " current" : ""}`}
@@ -74,7 +73,12 @@ export function Grid({ mediaSession, ids, rows, need, selection, currentId, onPi
                      title={row ? `${row.values.RelativePath}\\${row.values.File}  ${row.values.DateTime}` : ""}
                      onClick={(e) => onPick(id, index, e)} onDoubleClick={() => onOpen(index)}>
                   <img src={mediaUrl(id, "thumb", mediaSession)} alt={row?.values.File ?? ""} loading="lazy" draggable={false} />
-                  {selected && <span className="badge">{order}</span>}
+                  <button type="button" className="select-tile" aria-pressed={selected}
+                          aria-label={t("grid.selectFile", { file: row?.values.File ?? String(index + 1) })}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          onClick={(e) => { e.stopPropagation(); onPick(id, index, e, true); }}>
+                    <span aria-hidden="true">{selected ? "✓" : ""}</span>
+                  </button>
                   {deleted && <span className="del">{t("grid.deleted")}</span>}
                   {isVideo && <span className="video">▶</span>}
                   {duplicates[String(id)] !== undefined && <span className="dup">{t("grid.eventRow")}</span>}

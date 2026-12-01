@@ -29,6 +29,7 @@ class ServerConfig:
     password: str = ""
     roots: list[Path] = field(default_factory=list)
     open_path: Path | None = None
+    desktop_directory: Path | None = None
 
     @property
     def server_mode(self) -> bool:

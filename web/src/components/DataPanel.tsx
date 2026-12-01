@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { ActionIcon } from "./ActionIcon";
+import { useEffect, useRef, useState } from "react";
 import { ApiError } from "../api";
 import { useI18n } from "../i18n";
 import type { Control, Palette, Row } from "../types";
@@ -29,29 +30,37 @@ export function speciesChange(palette: Palette, row: Row | null, flag: string, o
   return values;
 }
 
+export function editablePalette(controls: Control[], palette: Palette, locked: Set<string>): Palette {
+  const byLabel = new Map(controls.map((c) => [c.dataLabel, c]));
+  const items = palette.items.filter((item) => {
+    const control = byLabel.get(item.flag);
+    return control?.type === "Flag" && control.visible && !locked.has(item.flag);
+  }).map((item) => ({ ...item, counter: item.counter && byLabel.get(item.counter)?.type === "Counter" &&
+    !locked.has(item.counter) ? item.counter : null }));
+  return { ...palette, items };
+}
+
 export function DataPanel({ controls, row, palette, locked, readOnly, bulkCount, onChange, onCopyPrevious, canCopyPrevious,
-                           afterSpecies, onNext, canNext }: {
+                           afterButtons, onConfigureButtons, onConfigureFields, pinnedFields = [] }: {
   controls: Control[];
   row: Row | null;
   palette: Palette;
   locked: Set<string>;
   readOnly: boolean;
   bulkCount: number;
-  onChange: (values: Record<string, string>, confirmText?: string) => Promise<void>;
+  onChange: (values: Record<string, string>) => Promise<void>;
   onCopyPrevious: () => void;
   canCopyPrevious: boolean;
-  afterSpecies?: React.ReactNode;
-  onNext?: () => void;
-  canNext?: boolean;
+  afterButtons?: React.ReactNode;
+  onConfigureButtons: () => void;
+  onConfigureFields: () => void;
+  pinnedFields?: string[];
 }) {
   const { t } = useI18n();
   const byLabel = new Map(controls.map((c) => [c.dataLabel, c]));
-  const paletteItems = palette.items.filter((item) => {
-    const control = byLabel.get(item.flag);
-    return control?.type === "Flag" && control.visible && !locked.has(item.flag);
-  }).map((item) => ({ ...item, counter: item.counter && byLabel.get(item.counter)?.type === "Counter" &&
-    !locked.has(item.counter) ? item.counter : null }));
-  const inputPalette = { ...palette, items: paletteItems };
+  const inputPalette = editablePalette(controls, palette, locked);
+  const pinned = new Set(pinnedFields);
+  const paletteItems = [...inputPalette.items].sort((a, b) => Number(pinned.has(b.flag)) - Number(pinned.has(a.flag)));
   const paletteFlags = new Set(paletteItems.map((i) => i.flag));
   const counterOwners = new Map<string, string>();
   for (const item of paletteItems) {
@@ -64,45 +73,57 @@ export function DataPanel({ controls, row, palette, locked, readOnly, bulkCount,
   const values = bulk ? {} as Record<string, string> : row?.values ?? {};
 
   const write = (label: string, value: string) => {
-    const control = byLabel.get(label);
-    const confirmText = bulk
-      ? t("data.bulkConfirm", { count: bulkCount, field: control?.label ?? label, value })
-      : undefined;
     const flag = counterOwners.get(label);
     return onChange(flag ? speciesChange(inputPalette, bulk ? null : row, flag, Number(value) > 0, value)
-      : { [label]: value }, confirmText);
+      : { [label]: value });
   };
-  const toggle = (flag: string, label: string, on: boolean) => {
+  const toggle = (flag: string, on: boolean) => {
     const change = speciesChange(inputPalette, bulk ? null : row, flag, on);
-    onChange(change, bulk ? t("data.bulkConfirm", { count: bulkCount, field: label, value: String(on) }) : undefined);
+    onChange(change);
   };
+  const primary: Control[] = [];
+  const extra: Control[] = [];
+  for (const control of others) {
+    const owner = counterOwners.get(control.dataLabel);
+    const inline = owner !== undefined && !bulk && isTrue(values[owner]);
+    if (locked.has(control.dataLabel) || (owner && (!pinned.has(control.dataLabel) || inline))) {
+      extra.push(control);
+    } else {
+      primary.push(control);
+    }
+  }
+  primary.sort((a, b) => Number(pinned.has(b.dataLabel)) - Number(pinned.has(a.dataLabel)));
+  const renderField = (c: Control) => (
+    <ControlField key={c.dataLabel} control={c} value={values[c.dataLabel] ?? ""} bulk={bulk}
+                  disabled={disabled} locked={locked.has(c.dataLabel)} stepButtons={!bulk && counterOwners.has(c.dataLabel)}
+                  onCommit={(v) => write(c.dataLabel, v)} />
+  );
   const dateTime = byLabel.get("DateTime");
 
   return (
     <>
       <div className="scroll">
-        {bulk && <div className="grp"><div className="bulk"><strong>{t("data.bulk", { count: bulkCount })}</strong><br />{t("data.bulkHint", { count: bulkCount })}</div></div>}
-        <div className="grp">
-          <div className="gt">{t("data.species")}</div>
-          {paletteItems.length === 0 && <p className="note">{t("data.noPalette")}</p>}
+        {paletteItems.length > 0 && <div className="grp">
+          <div className="gt">{t("data.inputButtons")}</div>
           <div className="pal">
             {paletteItems.map((item) => {
               const control = byLabel.get(item.flag);
               if (!control) return null;
+              const name = item.displayName?.trim() || control.label;
               const on = !bulk && isTrue(values[item.flag]);
               const count = item.counter && !bulk ? Number(values[item.counter] || 0) : null;
               return (
-                <div key={item.flag} className={`spc${on ? " on" : ""}`} title={control.tooltip || control.label}>
+                <div key={item.flag} id={`palette-${item.flag}`} className={`spc${on ? " on" : ""}`} title={control.tooltip || name}>
                   <button type="button" className="nm" aria-pressed={on} disabled={disabled}
-                          onClick={() => toggle(item.flag, control.label, !on)}>
-                    {item.key && <kbd>{item.key}</kbd>}<span>{control.label}</span>
+                          onClick={() => toggle(item.flag, !on)}>
+                    {item.key && <kbd>{item.key}</kbd>}<span>{name}</span>
                   </button>
                   {on && count !== null && item.counter && (
                     <div className="st">
-                      <button type="button" disabled={disabled} aria-label={`${control.label} −`}
+                      <button type="button" disabled={disabled} aria-label={`${name} −`}
                               onClick={() => write(item.counter!, String(Math.max(0, count - 1)))}>−</button>
-                      <output aria-label={byLabel.get(item.counter)?.label}>{count}</output>
-                      <button type="button" disabled={disabled} aria-label={`${control.label} ＋`}
+                      <output aria-label={item.displayName?.trim() ? t("data.buttonCount", { name }) : byLabel.get(item.counter)?.label}>{count}</output>
+                      <button type="button" disabled={disabled} aria-label={`${name} ＋`}
                               onClick={() => write(item.counter!, String(count + 1))}>+</button>
                     </div>
                   )}
@@ -110,29 +131,35 @@ export function DataPanel({ controls, row, palette, locked, readOnly, bulkCount,
               );
             })}
           </div>
-        </div>
-        {afterSpecies}
+        </div>}
+        {afterButtons}
         <div className="grp">
           <div className="gt">
             {t("data.fields")}
+            <button type="button" className="icon-btn small" onClick={onConfigureFields}
+                    aria-label={t("data.configureFields")} title={t("data.configureFields")}>
+              <ActionIcon name="settings" size={18} />
+            </button>
             {!bulk && (
               <button type="button" className="btn sm" disabled={disabled || !canCopyPrevious} onClick={onCopyPrevious}>
                 {t("data.samePrev")}
               </button>
             )}
           </div>
-          <div className="fg">
-            {others.map((c) => (
-              <ControlField key={c.dataLabel} control={c} value={values[c.dataLabel] ?? ""} bulk={bulk}
-                            disabled={disabled} locked={locked.has(c.dataLabel)}
-                            stepButtons={!bulk && counterOwners.has(c.dataLabel)}
-                            onCommit={(v) => write(c.dataLabel, v)} />
-            ))}
-            {dateTime && !bulk && row && (
-              <ControlField control={dateTime} value={values.DateTime ?? ""} disabled={disabled}
-                            locked={false} bulk={false} onCommit={(v) => write("DateTime", v)} />
-            )}
-          </div>
+          <div className="fg">{primary.map(renderField)}</div>
+          {(extra.length > 0 || (dateTime && !bulk && row)) && (
+            <details>
+              <summary>{t("data.allFields")}</summary>
+              <div className="fg">
+                {extra.map(renderField)}
+                {dateTime && !bulk && row && renderField(dateTime)}
+              </div>
+            </details>
+          )}
+          {paletteItems.length === 0 && !readOnly && (
+            <button type="button" className="btn small" style={{ alignSelf: "flex-start" }}
+                    onClick={onConfigureButtons}>{t("data.configureButtons")}</button>
+          )}
         </div>
       </div>
       <div className="foot">
@@ -143,8 +170,6 @@ export function DataPanel({ controls, row, palette, locked, readOnly, bulkCount,
             {t("data.deleteFlag")}
           </label>
         )}
-        <span className="spacer" />
-        {onNext && <button type="button" className="btn main" disabled={!canNext} onClick={onNext}>{t("data.next")} →</button>}
       </div>
     </>
   );
@@ -233,15 +258,20 @@ function TextField({ value, onCommit, multiline, disabled, id, inputMode, placeh
   inputMode?: "numeric" | "decimal"; placeholder?: string; ariaLabel?: string;
 }) {
   const [draft, setDraft] = useState(value);
+  const skipBlur = useRef(false);
   useEffect(() => setDraft(value), [value]);
   const props = {
     id, disabled, value: draft, placeholder, "aria-label": ariaLabel,
     onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setDraft(e.target.value),
-    onBlur: () => draft !== value && onCommit(draft),
+    onBlur: () => {
+      if (skipBlur.current) { skipBlur.current = false; return; }
+      if (draft !== value) void onCommit(draft);
+    },
     onKeyDown: (e: React.KeyboardEvent) => {
       if (e.key === "Enter" && !multiline) {
         (e.target as HTMLElement).blur();
       } else if (e.key === "Escape") {
+        skipBlur.current = true;
         setDraft(value);
         (e.target as HTMLElement).blur();
       }

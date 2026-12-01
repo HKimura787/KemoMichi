@@ -45,6 +45,7 @@ export interface Row {
 }
 
 export interface PaletteItem {
+  displayName?: string;
   flag: string;
   counter: string | null;
   key: string;
@@ -52,6 +53,7 @@ export interface PaletteItem {
 
 export interface Palette {
   items: PaletteItem[];
+  inactiveItems?: PaletteItem[];
   single: boolean;
 }
 
@@ -68,14 +70,41 @@ export interface EventColumns {
   continuityGap: number;
 }
 
+export interface RecentProject {
+  path: string;
+  name: string;
+  total: number;
+  at: number;
+  readOnly?: boolean;
+  position?: ReviewPosition | null;
+}
+
 export interface ReviewPosition {
+  ordinal?: number;
+  visible?: number;
   fileId: number;
   frame: number;
   filter: Filter;
   view: "viewer" | "grid" | "table";
 }
 
-export interface Project {
+export interface HistoryAction {
+  id: string;
+  kind: "edit" | "start" | "end" | "update" | "reopen" | "delete";
+  count: number;
+  eventId?: number;
+  fields?: string[];
+  fileIds: number[];
+}
+
+export interface HistoryState {
+  canUndo: boolean;
+  canRedo: boolean;
+  undoAction: HistoryAction | null;
+  redoAction: HistoryAction | null;
+}
+
+export interface Project extends HistoryState {
   path: string;
   root: string;
   name: string;
@@ -86,15 +115,13 @@ export interface Project {
   controls: Control[];
   total: number;
   hasRecognitions: boolean;
-  settings: { palette?: Palette; bboxThreshold?: number; reviewPosition?: ReviewPosition; [key: string]: unknown };
+  settings: { buttonNames?: Record<string, string>; palette?: Palette; bboxThreshold?: number; reviewPosition?: ReviewPosition; [key: string]: unknown };
   lockedColumns: string[];
   eventColumns: EventColumns;
   duplicates: Record<string, number>;
   categories: { detection: Record<string, string>; classification: Record<string, string> };
   folders: { path: string; count: number }[];
   templatePath: string | null;
-  canUndo: boolean;
-  canRedo: boolean;
 }
 
 export interface Detection {
@@ -185,6 +212,7 @@ export interface Filter {
 }
 
 export interface Info {
+  desktopHistory?: boolean;
   version: string;
   serverMode: boolean;
   host: string;
